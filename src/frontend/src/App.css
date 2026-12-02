@@ -1,4 +1,4 @@
-.workspace { max-width: 48rem; margin: 0 auto; padding: clamp(1rem, 5vw, 3rem); }
+.workspace { max-width: 75rem; margin: 0 auto; padding: clamp(1rem, 4vw, 3rem); }
 header { margin-bottom: 1.5rem; }
 h1 { margin: 0; font-size: clamp(2rem, 7vw, 3.5rem); letter-spacing: -.05em; line-height: 1; }
 h2 { margin: 0 0 .75rem; font-size: 1.25rem; }
@@ -26,3 +26,23 @@ button:disabled { opacity: .6; cursor: default; }
 .assistant-message { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 1rem 1rem 0; }
 .revision-form { display: grid; gap: .7rem; margin-top: 1rem; }
 .revision-form[hidden] { display: none; }
+.upload-zone { border: 2px dashed #82988b; border-radius: .65rem; padding: 1.25rem; background: #f5faf7; }
+.upload-zone span { color: #3d5750; font-weight: normal; }
+.upload-list { display: grid; gap: .5rem; list-style: none; padding: 0; margin: 0; }
+.upload-list li { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; overflow-wrap: anywhere; }
+.upload-list li > span { flex: 1 1 12rem; }
+.upload-list input[type="number"], .revision-form input[type="number"] { width: 5rem; }
+.secondary { color: #195f49; background: #e8f0eb; padding: .35rem .7rem; }
+.plate-workspace { display: grid; grid-template-columns: minmax(12rem, 17rem) minmax(0, 1fr); gap: 1rem; }
+.plate-tree { background: #f3f8f5; padding: .85rem; border-radius: .6rem; margin-top: 1rem; max-height: 28rem; overflow: auto; }
+.plate-tree details { margin-top: .5rem; }
+.plate-tree summary { cursor: pointer; }
+.plate-tree ul { margin: .4rem 0; padding-inline-start: 1.1rem; }
+.plate-tree li { margin-bottom: .35rem; overflow-wrap: anywhere; }
+.part-selector { background: transparent; color: #195f49; padding: .3rem .4rem; text-align: left; }
+.part-selector[aria-pressed="true"] { background: #fae5d4; color: #713509; }
+.notice { margin-block: .45rem; padding: .55rem .75rem; border-inline-start: .22rem solid #659084; }
+.notice-warning { border-inline-start-color: #b27827; }
+.notice summary { cursor: pointer; }
+.notice p { margin-bottom: 0; }
+@media (max-width: 720px) { .plate-workspace { grid-template-columns: 1fr; } }

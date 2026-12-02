@@ -125,7 +125,7 @@ def validate_batch(archive, model_count, profile):
         )
 
 
-def run_orca(folder, variant_id, *, model_count=1):
+def run_orca(folder, variant_id, *, model_count=1, profile_folder=None):
     executable = find_orca()
     output = folder / "output"
     output.mkdir(exist_ok=True)
@@ -133,14 +133,16 @@ def run_orca(folder, variant_id, *, model_count=1):
     gcode_path = output / "result.gcode"
     archive_path.unlink(missing_ok=True)
     gcode_path.unlink(missing_ok=True)
+    profile_folder = profile_folder or folder / "profile"
+    presets = os.path.relpath(profile_folder, folder)
     args = [
         executable, "plate.3mf",
-        "--load-settings", f"profile/process-{variant_id}.json;profile/machine.json",
-        "--load-filaments", "profile/filament.json",
+        "--load-settings", f"{presets}/process-{variant_id}.json;{presets}/machine.json",
+        "--load-filaments", f"{presets}/filament.json",
         "--datadir", "orca-data", "--arrange", "0", "--orient", "0",
         "--slice", "0", "--outputdir", "output", "--export-3mf", archive_path.name,
     ]
-    profile = load_profile(folder / "profile")
+    profile = load_profile(profile_folder)
     if profile.bed_type:
         args.append(f"--curr-bed-type={profile.bed_type}")
     if model_count > 1:

@@ -4,6 +4,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from time import perf_counter
 
 import httpx2
 from mcp import Client, StdioServerParameters
@@ -80,8 +81,8 @@ def local_arguments(step, results, variants, prompt, previous):
                 "balanced": "Средние значения высоты слоя и заполнения.",
             }
             layout = ""
-            if "parts" in pose:
-                layout = " На одной пластине размещено деталей: " + str(len(pose["parts"])) + "."
+            if "plate_count" in pose:
+                layout = f" Размещено деталей: {pose['placed_count']}. Столов: {pose['plate_count']}."
             return {
                 "orientation_id": pose["id"], "variant_id": variant.id,
                 "rationale": f"Выбран вариант «{variant.id}» с заполнением {variant.infill_pct}%, "
@@ -99,9 +100,28 @@ async def ask(client, messages, spec=None, tool_choice="auto"):
     try:
         response = await client.post("chat/completions", json=data)
         response.raise_for_status()
-        return response.json()["choices"][0]["message"]
+        message = response.json()["choices"][0]["message"]
+        if not isinstance(message, dict):
+            raise ValueError("Invalid message object")
+        return message
+    except httpx2.TimeoutException as exc:
+        raise WorkflowError("LLM_TIMEOUT", "Нейросеть не ответила за отведённое время.") from exc
     except (httpx2.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
         raise WorkflowError("LLM_FAILED", "Провайдер LLM не вернул корректный ответ.") from exc
+
+
+def summarize_plan(project):
+    pose = project["orientation"]
+    parts = pose.get("parts", [pose])
+    return {
+        **project,
+        "orientation": {
+            **{key: value for key, value in pose.items() if key not in {"parts", "unplaced", "model_to_plate"}},
+            "plate_count": len({part.get("plate_id", 1) for part in parts}),
+            "placed_count": len(parts),
+            "unplaced_count": len(pose.get("unplaced", [])),
+        },
+    }
 
 
 def worker_transport(job_id, revision):
@@ -127,9 +147,19 @@ async def call_worker(mcp, step, job_id, args):
     return output
 
 
-async def slice_workflow(job_id, revision):
+async def slice_workflow(job_id, revision, plates):
     async with Client(worker_transport(job_id, revision), read_timeout_seconds=330) as mcp:
-        return await call_worker(mcp, "slice_model", job_id, {})
+        results = []
+        for plate in plates:
+            started = perf_counter()
+            data = await call_worker(mcp, "slice_model", job_id, {"plate_id": plate["id"]})
+            results.append({**plate, **data, "processing_seconds": round(perf_counter() - started, 3)})
+        metrics = {}
+        for key in ("estimated_seconds", "filament_g", "filament_mm"):
+            values = [entry["metrics"][key] for entry in results]
+            metrics[key] = sum(values) if all(value is not None for value in values) else None
+        warnings = [f"Стол №{entry['id']}. {entry['slice_warning']}" for entry in results if entry.get("slice_warning")]
+        return {"plates": results, "metrics": metrics, **({"slice_warning": " ".join(warnings)} if warnings else {})}
 
 
 async def run_workflow(job_id, folder, revision, prompt, progress, previous=None, history=()):
@@ -137,11 +167,13 @@ async def run_workflow(job_id, folder, revision, prompt, progress, previous=None
     profile = load_profile(profile_folder)
     transport = worker_transport(job_id, revision)
     mode = os.getenv("LLM_MODE", "local")
-    enabled = mode == "api"
+    enabled = mode in {"api", "local-api"}
+    api_key = os.getenv("LLM_API_KEY", "").strip()
+    base_url = os.getenv("LLM_BASE_URL", "").strip() if enabled else ""
     tool_choice = os.getenv("LLM_TOOL_CHOICE", "auto")
-    if mode not in {"local", "api"} or (enabled and not all(
-        os.getenv(key) for key in ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL")
-    )):
+    if mode not in {"local", "api", "local-api"} or (
+        enabled and not (base_url and os.getenv("LLM_MODEL", "").strip())
+    ) or (mode == "api" and not api_key):
         raise WorkflowError("LLM_NOT_CONFIGURED", "Проверьте конфигурацию провайдера LLM.")
     if enabled and tool_choice not in {"auto", "named"}:
         raise WorkflowError("LLM_NOT_CONFIGURED", "LLM_TOOL_CHOICE должен иметь значение auto или named.")
@@ -150,8 +182,8 @@ async def run_workflow(job_id, folder, revision, prompt, progress, previous=None
             "Помоги подготовить FDM-печать. Используй текущий инструмент. "
             "Выбирай только измеренные ориентации и утверждённые варианты. "
             "Для партии выбирай приоритет раскладки по пожеланиям пользователя. "
-            "Координаты и зазоры для всей пластины вычисляет MCP, выбирай только возвращённый ID раскладки. "
-            "Один профиль процесса и материал применяются ко всей пластине. "
+            "Координаты и зазоры для всех пластин вычисляет MCP, выбирай только возвращённый ID раскладки. "
+            "Один профиль процесса и материал применяются ко всему проекту. "
             "Для нависаний нужен вариант с древовидными поддержками. "
             "Нагрузку указывай трёхмерным вектором в осях исходного STL. "
             "При правке сохраняй ранее заданное направление, если его не просят менять. "
@@ -171,13 +203,15 @@ async def run_workflow(job_id, folder, revision, prompt, progress, previous=None
     ]
     if previous:
         messages.insert(1, {"role": "system", "content": "Предыдущий план для сравнения: " +
-            json.dumps(previous, ensure_ascii=False)})
+            json.dumps(summarize_plan(previous), ensure_ascii=False)})
     outputs = {}
-    headers = {"Authorization": "Bearer " + os.getenv("LLM_API_KEY", "")} if enabled else {}
+    timings = {}
+    api_requests = 0
+    headers = {"Authorization": "Bearer " + api_key} if enabled and api_key else {}
     async with (
         Client(transport, read_timeout_seconds=330) as mcp,
         httpx2.AsyncClient(
-            base_url=os.getenv("LLM_BASE_URL") or "http://127.0.0.1", headers=headers, timeout=35,
+            base_url=base_url or "http://127.0.0.1", headers=headers, timeout=35, trust_env=mode == "api",
         ) as llm,
     ):
         tools = {tool.name: tool for tool in (await mcp.list_tools()).tools}
@@ -192,6 +226,7 @@ async def run_workflow(job_id, folder, revision, prompt, progress, previous=None
                 spec = {"type": "function", "function": {
                     "name": step, "description": tool.description, "parameters": schema,
                 }}
+                api_requests += 1
                 message = await ask(llm, messages, spec, tool_choice)
                 try:
                     call, = message["tool_calls"]
@@ -206,12 +241,15 @@ async def run_workflow(job_id, folder, revision, prompt, progress, previous=None
                 messages.append({"role": "assistant", "content": message.get("content"), "tool_calls": [call]})
             else:
                 args = local_arguments(step, outputs, profile.variants, prompt, previous)
+            started = perf_counter()
             output = await call_worker(mcp, step, job_id, args)
+            timings[step] = round(perf_counter() - started, 3)
             outputs[step] = output
             if enabled and step != "preview_model":
                 messages.append({
                     "role": "tool", "tool_call_id": call_id,
-                    "content": json.dumps(output, ensure_ascii=False),
+                    "content": json.dumps(summarize_plan(output) if step == "set_parameters" else output,
+                                          ensure_ascii=False),
                 })
         project = outputs["set_parameters"]
         variant = project["variant"]
@@ -220,13 +258,18 @@ async def run_workflow(job_id, folder, revision, prompt, progress, previous=None
             f"Выбранная ориентация даёт {project['orientation']['contact_mm2']:.1f} мм² контакта со столом."
         )
         if enabled:
-            messages.append({"role": "system", "content": json.dumps(outputs["preview_model"], ensure_ascii=False)})
+            preview = outputs["preview_model"]
+            brief = {**preview, "plates": [{"id": plate["id"], "instance_count": plate["instance_count"]}
+                                           for plate in preview["plates"]]}
+            messages.append({"role": "system", "content": json.dumps(brief, ensure_ascii=False)})
             messages.append({"role": "user", "content": "Объясни выбранные настройки и причины, отличия от предыдущего плана и риски. План ожидает подтверждения, нарезка ещё не началась."})
             try:
+                api_requests += 1
                 message = (await ask(llm, messages)).get("content") or message
             except WorkflowError:
                 pass  # The selected parameters and output already exist.
     return {
         "message": message, "mode": mode, "geometry": outputs["inspect_model"],
         "project": outputs["set_parameters"], **outputs["preview_model"],
+        "execution": {"api_requests": api_requests, "stage_seconds": timings},
     }

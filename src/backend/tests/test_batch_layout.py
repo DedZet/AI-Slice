@@ -125,3 +125,81 @@ class BatchLayoutTest(unittest.TestCase):
                     self.assertEqual(len(plate["bbox_objects"]), 2)
                     self.assertFalse(plate["is_seq_print"])
                 self.assertEqual(client.get(endpoint + "/artifacts/result.gcode").status_code, 200)
+
+    def test_prepare_edit_and_reslice_multiple_plates(self):
+        try:
+            executable = find_orca()
+        except WorkflowError:
+            self.skipTest("OrcaSlicer is required for the integration test")
+
+        root = Path(__file__).resolve().parents[2]
+        cube = trimesh.creation.box(extents=[18, 18, 18]).export(file_type="stl")
+        oversized = trimesh.creation.box(extents=[300, 300, 300]).export(file_type="stl")
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            jobs = directory / "jobs"
+            profiles = directory / "profiles"
+            target = profiles / "small-bed"
+            shutil.copytree(root / "profiles" / "creality-ender-3-v3-se", target)
+            manifest = target / "profile-pla.json"
+            settings = json.loads(manifest.read_text())
+            settings.update(bed_origin_mm=[0, 0], bed_size_mm=[105, 105, 200], margin_mm=5)
+            manifest.write_text(json.dumps(settings), encoding="utf-8")
+
+            with (
+                patch("main.JOBS", jobs), patch("agent.JOBS", jobs), patch("contracts.JOBS", jobs),
+                patch("contracts.PROFILES", profiles),
+                patch.dict(os.environ, {"ORCA_SLICER_BIN": str(executable), "LLM_MODE": "local"}),
+                TestClient(app) as client,
+            ):
+                upload = {"model": ("cube.stl", cube)}
+                self.assertEqual(client.post("/api/model-preview", files=upload).status_code, 200)
+                response = client.post("/api/jobs", files=upload, data={
+                    "prompt": "Печатай без поддержек", "profile_id": "small-bed-pla", "model_counts": "[40]",
+                })
+                self.assertEqual(response.status_code, 202, response.text)
+                endpoint = f"/api/jobs/{response.json()['job_id']}"
+                state = client.get(endpoint).json()
+                self.assertEqual(state["status"], "review", state)
+                plates = state["result"]["plates"]
+                self.assertGreater(len(plates), 1)
+                self.assertEqual(sum(plate["instance_count"] for plate in plates), 40)
+                self.assertEqual(client.get(endpoint + "/preview/1.stl?plate=2").status_code, 200)
+                self.assertEqual(client.post(endpoint + "/approve", json={"revision": 1}).status_code, 202)
+                state = client.get(endpoint).json()
+                self.assertEqual(state["status"], "approved", state)
+                self.assertEqual(len(state["artifacts"]), 2 * len(plates))
+                artifact = endpoint + "/artifacts/plate-2.gcode"
+                previous = client.get(artifact)
+                self.assertEqual(previous.status_code, 200)
+
+                response = client.post(endpoint + "/models", data={"revision": 1},
+                                       files={"model": ("oversized.stl", oversized)})
+                self.assertEqual(response.status_code, 202, response.text)
+                state = client.get(endpoint).json()
+                self.assertEqual(state["status"], "review", state)
+                unplaced = state["result"]["project"]["orientation"]["unplaced"]
+                self.assertEqual([item["instance_id"] for item in unplaced], ["1-0"])
+                self.assertEqual(client.get(artifact).status_code, 409)
+                self.assertEqual(client.post(endpoint + "/approve", json={"revision": 2}).status_code, 409)
+
+                response = client.post(endpoint + "/revise", json={
+                    "revision": 2, "prompt": "Печатай без поддержек", "excluded_instances": ["1-0"],
+                })
+                self.assertEqual(response.status_code, 202, response.text)
+                self.assertEqual(client.post(endpoint + "/approve", json={"revision": 3}).status_code, 202)
+                state = client.get(endpoint).json()
+                self.assertEqual(state["status"], "approved", state)
+                self.assertEqual([plate.get("reused_from_revision") for plate in state["result"]["plates"]],
+                                 [1] * len(plates))
+                self.assertEqual(client.get(artifact).content, previous.content)
+
+                new_plate = max(plate["id"] for plate in plates) + 1
+                response = client.post(endpoint + "/revise", json={
+                    "revision": 3, "prompt": "Печатай без поддержек", "plate_assignments": {"0-0": new_plate},
+                })
+                self.assertEqual(response.status_code, 202, response.text)
+                state = client.get(endpoint).json()
+                self.assertEqual(state["status"], "review", state)
+                parts = state["result"]["project"]["orientation"]["parts"]
+                self.assertEqual([part["instance_id"] for part in parts if part["plate_id"] == new_plate], ["0-0"])

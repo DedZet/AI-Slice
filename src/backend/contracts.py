@@ -20,6 +20,12 @@ def configured_path(key: str, default: str) -> Path:
 JOBS = configured_path("JOBS_ROOT", "jobs")
 PROFILES = configured_path("PROFILES_ROOT", "profiles")
 ARTIFACTS = ("result.gcode.3mf", "result.gcode")
+MAX_MODELS = 80
+MAX_INSTANCES = 120
+
+
+def plate_folder(revision_folder: Path, plate_id: int) -> Path:
+    return revision_folder if plate_id == 1 else revision_folder / f"plate-{plate_id}"
 BED_TEMPERATURES = {
     "Cool Plate": "cool_plate_temp",
     "Textured PEI Plate": "textured_plate_temp",

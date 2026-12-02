@@ -10,15 +10,29 @@ type PreviewProps = {
   url: string
   bedOrigin?: [number, number]
   bedSize?: [number, number, number]
+  parts?: { id: string; faces: number }[]
+  highlighted?: string
 }
 
-export default function ModelPreview({ url, bedOrigin, bedSize }: PreviewProps) {
+const baseColor = 0x287561
+const selectedColor = 0xb86521
+
+export default function ModelPreview({ url, bedOrigin, bedSize, parts, highlighted }: PreviewProps) {
   const host = useRef<HTMLDivElement>(null)
+  const selected = useRef<string>(undefined)
+  const partMaterials = useRef(new Map<string, MeshStandardMaterial>())
   const [error, setError] = useState('')
   const [ready, setReady] = useState(false)
   const [bedX, bedY] = bedOrigin ?? [0, 0]
   const [bedWidth, bedDepth] = bedSize ?? [0, 0]
   const hasBed = bedWidth > 0 && bedDepth > 0
+
+  useEffect(() => {
+    selected.current = highlighted
+    for (const [id, material] of partMaterials.current) {
+      material.color.setHex(id === highlighted ? selectedColor : baseColor)
+    }
+  }, [highlighted])
 
   useEffect(() => {
     const element = host.current
@@ -53,7 +67,8 @@ export default function ModelPreview({ url, bedOrigin, bedSize }: PreviewProps) 
     grid.rotation.x = Math.PI / 2
     grid.position.z = -.003
     scene.add(grid)
-    const material = new MeshStandardMaterial({ color: 0x287561, roughness: .75 })
+    const material = new MeshStandardMaterial({ color: baseColor, roughness: .75 })
+    const materials = partMaterials.current
     let mesh: Mesh | undefined
     const observer = new ResizeObserver(() => {
       const { clientWidth, clientHeight } = element
@@ -87,7 +102,16 @@ export default function ModelPreview({ url, bedOrigin, bedSize }: PreviewProps) 
       }
       geometry.translate(-center.x, -center.y, -box.min.z)
       geometry.scale(scale, scale, scale)
-      mesh = new Mesh(geometry, material)
+      if (parts?.length && parts.reduce((total, part) => total + part.faces * 3, 0) === geometry.getAttribute('position').count) {
+        let start = 0
+        parts.forEach((part, index) => {
+          geometry.addGroup(start, part.faces * 3, index)
+          start += part.faces * 3
+          const color = part.id === selected.current ? selectedColor : baseColor
+          materials.set(part.id, new MeshStandardMaterial({ color, roughness: .75 }))
+        })
+      }
+      mesh = new Mesh(geometry, materials.size ? Array.from(materials.values()) : material)
       scene.add(mesh)
       controls.target.z = size.z * scale / 2
       controls.update()
@@ -103,16 +127,18 @@ export default function ModelPreview({ url, bedOrigin, bedSize }: PreviewProps) 
       grid.dispose()
       mesh?.geometry.dispose()
       material.dispose()
+      materials.forEach(part => part.dispose())
+      materials.clear()
       renderer.dispose()
       renderer.domElement.remove()
     }
-  }, [url, bedX, bedY, bedWidth, bedDepth, hasBed])
+  }, [url, bedX, bedY, bedWidth, bedDepth, hasBed, parts])
 
   return (
     <figure className="preview">
       <div ref={host} className="preview-canvas" />
       <figcaption>
-        {error || (ready ? 'Перетаскивайте, чтобы вращать, и прокручивайте, чтобы приблизить. Показано размещение на столе до построения поддержек и траекторий.' : 'Загрузка 3D-модели…')}
+        {error || (ready ? 'Перетаскивайте, чтобы вращать, и прокручивайте, чтобы приблизить.' : 'Загрузка 3D-модели…')}
       </figcaption>
     </figure>
   )

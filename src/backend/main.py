@@ -3,21 +3,26 @@ import logging
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated
 from uuid import UUID, uuid4
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
-from pydantic import Field
+from pydantic import Field, TypeAdapter, ValidationError
 
 from agent import run_workflow, slice_workflow
-from model_import import INPUT_SUFFIXES, source_path
-from contracts import ARTIFACTS, Contract, JOBS, Slug, WorkflowError, checked_profile, job_dir, profile_manifests, read_json, save_json, snapshot_profile
+from geometry import mesh_from_stl
+from model_import import INPUT_SUFFIXES, normalize_model, source_path
+from contracts import ARTIFACTS, MAX_INSTANCES, MAX_MODELS, Contract, JOBS, Slug, WorkflowError, checked_profile, job_dir, plate_folder, profile_manifests, read_json, save_json, snapshot_profile
 
 MAX_UPLOAD = 16 * 1024**2
-MAX_MODELS = 3
+MAX_BATCH_UPLOAD = 128 * 1024**2
+Copies = Annotated[int, Field(ge=0, le=MAX_INSTANCES, strict=True)]
+PlateId = Annotated[int, Field(ge=1, le=MAX_INSTANCES, strict=True)]
+counts_adapter = TypeAdapter(list[Copies])
 logger = logging.getLogger(__name__)
 
 
@@ -74,6 +79,72 @@ def job_state(job_id: UUID):
         raise HTTPException(404, "Задача не найдена.") from exc
 
 
+def validate_counts(counts, sources):
+    if len(counts) != sources or not 1 <= sum(counts) <= MAX_INSTANCES:
+        raise HTTPException(422, f"Укажите количество для каждого файла. В проекте должно быть от 1 до {MAX_INSTANCES} деталей.")
+    return counts
+
+
+async def store_uploads(files, suffixes, folder, batch_bytes=0):
+    for index, (file, suffix) in enumerate(zip(files, suffixes, strict=True)):
+        total = 0
+        with source_path(folder, index, suffix).open("wb") as stream:
+            while chunk := await file.read(256 * 1024):
+                total += len(chunk)
+                batch_bytes += len(chunk)
+                if total > MAX_UPLOAD:
+                    raise HTTPException(413, "Лимит одного файла модели составляет 16 МиБ.")
+                if batch_bytes > MAX_BATCH_UPLOAD:
+                    raise HTTPException(413, "Суммарный лимит загрузки составляет 128 МиБ.")
+                stream.write(chunk)
+        if total == 0:
+            raise HTTPException(422, "Один из файлов моделей пуст.")
+
+
+def upload_metadata(files):
+    suffixes = [Path(file.filename or "").suffix.lower() for file in files]
+    if any(suffix not in INPUT_SUFFIXES for suffix in suffixes):
+        raise HTTPException(415, "Поддерживаются STL, 3MF, STEP и STP.")
+    names = [(file.filename or "").replace("\\", "/").rsplit("/", 1)[-1][:120] for file in files]
+    return names, suffixes
+
+
+def artifact_paths(plates):
+    if not plates or [plate["id"] for plate in plates] == [1]:
+        return {name: (1, name) for name in ARTIFACTS}
+    return {
+        f"plate-{plate['id']}{name.removeprefix('result')}": (plate["id"], name)
+        for plate in plates for name in ARTIFACTS
+    }
+
+
+def build_upload_preview(folder, suffix, contents):
+    source = source_path(folder, 0, suffix)
+    source.write_bytes(contents)
+    target = source_path(folder, 0)
+    normalize_model(source, target)
+    return mesh_from_stl(target).export(file_type="stl")
+
+
+@app.post("/api/model-preview")
+async def upload_preview(model: Annotated[UploadFile, File()]):
+    try:
+        suffix = Path(model.filename or "").suffix.lower()
+        if suffix not in INPUT_SUFFIXES:
+            raise HTTPException(415, "Поддерживаются STL, 3MF, STEP и STP.")
+        contents = await model.read(MAX_UPLOAD + 1)
+        if not contents or len(contents) > MAX_UPLOAD:
+            raise HTTPException(413 if contents else 422, "Файл должен содержать модель размером до 16 МиБ.")
+        async with app.state.worker:
+            with TemporaryDirectory(prefix="preview-", dir=JOBS) as path:
+                preview = await run_in_threadpool(build_upload_preview, Path(path), suffix, contents)
+        return Response(preview, media_type="model/stl")
+    except WorkflowError as exc:
+        raise HTTPException(422, {"code": exc.code, "message": str(exc)}) from exc
+    finally:
+        await model.close()
+
+
 async def prepare(job_id: UUID, slicing: bool = False):
     folder = job_dir(job_id)
     path = folder / "status.json"
@@ -87,10 +158,10 @@ async def prepare(job_id: UUID, slicing: bool = False):
     async with app.state.worker:
         try:
             if slicing:
-                sliced = await slice_workflow(job_id, revision)
+                sliced = await slice_workflow(job_id, revision, state["result"].get("plates", [{"id": 1}]))
                 save_json(path, {
                     **state, "status": "approved", "result": {**state["result"], **sliced},
-                    "artifacts": list(ARTIFACTS),
+                    "artifacts": list(artifact_paths(sliced["plates"])),
                 })
             else:
                 result = await run_workflow(
@@ -114,38 +185,36 @@ async def prepare(job_id: UUID, slicing: bool = False):
 @app.post("/api/jobs", status_code=202)
 async def create_job(
     background: BackgroundTasks,
-    model: Annotated[list[UploadFile], File(min_length=1, max_length=MAX_MODELS)],
+    model: Annotated[list[UploadFile], File(min_length=1)],
     profile_id: Annotated[Slug, Form()],
     prompt: Annotated[str, Form(min_length=1, max_length=4000)],
+    model_counts: Annotated[str | None, Form(max_length=1024)] = None,
 ):
-    suffixes = [Path(file.filename or "").suffix.lower() for file in model]
-    if any(suffix not in INPUT_SUFFIXES for suffix in suffixes):
-        raise HTTPException(415, "Поддерживаются STL, 3MF, STEP и STP.")
+    if len(model) > MAX_MODELS:
+        raise HTTPException(422, f"За один раз можно загрузить до {MAX_MODELS} файлов.")
+    try:
+        counts = counts_adapter.validate_json(model_counts) if model_counts is not None else [1] * len(model)
+    except ValidationError as exc:
+        raise HTTPException(422, "Количество копий должно быть целым числом.") from exc
+    validate_counts(counts, len(model))
+    if 0 in counts:
+        raise HTTPException(422, "Для каждого загруженного файла укажите хотя бы одну копию.")
+    names, suffixes = upload_metadata(model)
     if not prompt.strip():
         raise HTTPException(422, "Введите пожелания к печати.")
 
     job_id = uuid4()
     folder = job_dir(job_id)
     folder.mkdir()
-    names = [(file.filename or "").replace("\\", "/").rsplit("/", 1)[-1][:120] for file in model]
     state = {
         "job_id": str(job_id), "status": "uploading", "revision": 1,
         "profile_id": profile_id, "prompt": prompt.strip(), "models": names, "model_suffixes": suffixes,
+        "model_counts": counts,
     }
     path = folder / "status.json"
     save_json(path, state)
     try:
-        for index, (file, suffix) in enumerate(zip(model, suffixes, strict=True)):
-            source = source_path(folder, index, suffix)
-            total = 0
-            with source.open("wb") as stream:
-                while chunk := await file.read(256 * 1024):
-                    total += len(chunk)
-                    if total > MAX_UPLOAD:
-                        raise HTTPException(413, "Лимит одного файла модели составляет 16 МиБ.")
-                    stream.write(chunk)
-            if total == 0:
-                raise HTTPException(422, "Один из файлов моделей пуст.")
+        await store_uploads(model, suffixes, folder)
         revision_folder = folder / "rev-1"
         revision_folder.mkdir()
         await run_in_threadpool(snapshot_profile, profile_id, revision_folder / "profile")
@@ -178,17 +247,39 @@ class Approval(Contract):
 class RevisionRequest(Approval):
     prompt: Annotated[str, Field(min_length=1, max_length=4000)]
     profile_id: Slug | None = None
+    model_counts: list[Copies] | None = None
+    plate_assignments: dict[str, PlateId] | None = None
+    excluded_instances: list[str] | None = None
 
 
-@app.post("/api/jobs/{job_id}/revise", status_code=202)
-async def revise(job_id: UUID, change: RevisionRequest, background: BackgroundTasks):
+def editable_job(job_id, revision):
     state = job_state(job_id)
-    if state["status"] not in {"review", "failed"} or state.get("revision") != change.revision:
+    if state["status"] not in {"review", "failed", "approved"} or state.get("revision") != revision:
         raise HTTPException(409, "Обновите задачу, чтобы редактировать текущую версию.")
+    if revision >= 20:
+        raise HTTPException(409, "Достигнут лимит версий задачи.")
+    return state
+
+
+def queue_revision(job_id, state, change, background):
     if not change.prompt.strip():
         raise HTTPException(422, "Опишите, что нужно изменить.")
-    if change.revision >= 20:
-        raise HTTPException(409, "Достигнут лимит версий задачи.")
+    existing_counts = state.get("model_counts", [1] * len(state["models"]))
+    counts = validate_counts(change.model_counts if change.model_counts is not None else existing_counts, len(existing_counts))
+    instance_ids = {f"{index}-{number}" for index, count in enumerate(counts) for number in range(count)}
+    if change.excluded_instances is not None and set(change.excluded_instances) - instance_ids:
+        raise HTTPException(422, "Один из удаляемых экземпляров отсутствует в проекте.")
+    excluded = set(change.excluded_instances if change.excluded_instances is not None
+                   else state.get("excluded_instances", [])) & instance_ids
+    instance_ids -= excluded
+    if not instance_ids:
+        raise HTTPException(422, "В проекте должна остаться хотя бы одна деталь.")
+    if change.plate_assignments is not None and change.plate_assignments.keys() - instance_ids:
+        raise HTTPException(422, "Один из закрепляемых экземпляров отсутствует в проекте.")
+    assignments = change.plate_assignments if change.plate_assignments is not None else {
+        identifier: plate for identifier, plate in state.get("plate_assignments", {}).items()
+        if identifier in instance_ids
+    }
     history = [*state.get("history", []), {"role": "user", "content": state["prompt"]}]
     result = state.get("result")
     if result and result["revision"] == change.revision:
@@ -208,10 +299,56 @@ async def revise(job_id: UUID, change: RevisionRequest, background: BackgroundTa
         raise HTTPException(422, {"code": exc.code, "message": str(exc)}) from exc
     state.pop("error", None)
     state.pop("approved_revision", None)
-    state.update(status="queued", revision=revision, profile_id=profile_id, prompt=change.prompt.strip(), history=history)
+    state.pop("artifacts", None)
+    state.update(status="queued", revision=revision, profile_id=profile_id, prompt=change.prompt.strip(), history=history,
+                 model_counts=counts, plate_assignments=assignments, excluded_instances=sorted(excluded))
     save_json(folder / "status.json", state)
     background.add_task(prepare, job_id)
     return state
+
+
+@app.post("/api/jobs/{job_id}/revise", status_code=202)
+async def revise(job_id: UUID, change: RevisionRequest, background: BackgroundTasks):
+    return queue_revision(job_id, editable_job(job_id, change.revision), change, background)
+
+
+@app.post("/api/jobs/{job_id}/models", status_code=202)
+async def add_models(
+    job_id: UUID, background: BackgroundTasks,
+    revision: Annotated[int, Form(ge=1)],
+    model: Annotated[list[UploadFile], File(min_length=1)],
+):
+    folder = job_dir(job_id)
+    try:
+        state = editable_job(job_id, revision)
+        names, suffixes = upload_metadata(model)
+        start = len(state["models"])
+        counts = state.get("model_counts", [1] * start)
+        if start + len(model) > MAX_MODELS or sum(counts) + len(model) > MAX_INSTANCES:
+            raise HTTPException(422, f"В одном проекте можно хранить до {MAX_MODELS} источников и {MAX_INSTANCES} деталей.")
+        existing_suffixes = state.get("model_suffixes", [".stl"] * start)
+        previous_size = sum(source_path(folder, index, suffix).stat().st_size
+                            for index, suffix in enumerate(existing_suffixes))
+        with TemporaryDirectory(prefix="add-", dir=folder) as temp:
+            staged = Path(temp)
+            await store_uploads(model, suffixes, staged, previous_size)
+            state = editable_job(job_id, revision)
+            state.update(models=[*state["models"], *names],
+                         model_suffixes=[*existing_suffixes, *suffixes], model_counts=[*counts, *([1] * len(model))])
+            added = []
+            try:
+                for index, suffix in enumerate(suffixes):
+                    target = source_path(folder, start + index, suffix)
+                    source_path(staged, index, suffix).replace(target)
+                    added.append(target)
+                return queue_revision(job_id, state, RevisionRequest(revision=revision, prompt=state["prompt"]), background)
+            except Exception:
+                for target in added:
+                    target.unlink(missing_ok=True)
+                raise
+    finally:
+        for file in model:
+            await file.close()
 
 
 @app.post("/api/jobs/{job_id}/approve", status_code=202)
@@ -223,6 +360,8 @@ async def approve(job_id: UUID, approval: Approval, background: BackgroundTasks)
         return state
     if state["status"] != "review":
         raise HTTPException(409, "План ещё недоступен для подтверждения.")
+    if state["result"]["project"]["orientation"].get("unplaced"):
+        raise HTTPException(409, "Сначала разместите или исключите детали, для которых не найден стол.")
     state.pop("error", None)
     state.update(status="slicing", approved_revision=approval.revision, step="slice_model")
     save_json(job_dir(job_id) / "status.json", state)
@@ -231,11 +370,13 @@ async def approve(job_id: UUID, approval: Approval, background: BackgroundTasks)
 
 
 @app.get("/api/jobs/{job_id}/preview/{revision}.stl")
-async def preview(job_id: UUID, revision: int):
+async def preview(job_id: UUID, revision: int, plate: int = 1):
     state = job_state(job_id)
     if not 1 <= revision <= state.get("result", {}).get("revision", 0):
         raise HTTPException(404, "Предпросмотр не найден.")
-    path = job_dir(job_id) / f"rev-{revision}" / "preview.stl"
+    if not 1 <= plate <= MAX_INSTANCES:
+        raise HTTPException(404, "Стол не найден.")
+    path = plate_folder(job_dir(job_id) / f"rev-{revision}", plate) / "preview.stl"
     if not path.is_file():
         raise HTTPException(404, "Предпросмотр не найден.")
     return FileResponse(path, media_type="model/stl")
@@ -244,14 +385,16 @@ async def preview(job_id: UUID, revision: int):
 @app.get("/api/jobs/{job_id}/artifacts/{name}")
 async def artifact(job_id: UUID, name: str):
     state = job_state(job_id)
-    if name not in ARTIFACTS:
+    offered = artifact_paths(state.get("result", {}).get("plates", []))
+    if name not in offered:
         raise HTTPException(404, "Артефакт не найден.")
     if state["status"] != "approved":
         raise HTTPException(409, "Подтвердите результат перед скачиванием.")
     folder = job_dir(job_id)
     if "revision" in state:
         folder /= f"rev-{state['revision']}"
-    path = folder / "output" / name
+    plate, filename = offered[name]
+    path = plate_folder(folder, plate) / "output" / filename
     if not path.is_file():
         raise HTTPException(404, "Артефакт не найден.")
     return FileResponse(path, filename=name, media_type="application/octet-stream")

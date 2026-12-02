@@ -27,6 +27,10 @@ class RevisionFlowTest(unittest.TestCase):
         tool_calls = []
 
         def model(request):
+            if request.url.host == "127.0.0.1":
+                self.assertNotIn("Authorization", request.headers)
+            else:
+                self.assertEqual(request.headers["Authorization"], "Bearer mock")
             payload = json.loads(request.content)
             messages = payload["messages"]
             editing = any(item["content"] == "Уменьши высоту слоя" for item in messages)
@@ -100,3 +104,14 @@ class RevisionFlowTest(unittest.TestCase):
             self.assertTrue(client.get(path + "/artifacts/result.gcode.3mf").content.startswith(b"PK"))
             self.assertFalse((jobs / job_id / "rev-1" / "orca.log").exists())
             self.assertEqual(tool_calls, ["inspect_model", "analyze_orientations", "set_parameters"] * 2)
+
+            with patch.dict(os.environ, {
+                "LLM_MODE": "local-api", "LLM_BASE_URL": "http://127.0.0.1:8080/v1/", "LLM_API_KEY": "",
+            }):
+                response = client.post("/api/jobs", files={"model": ("box.stl", box)}, data={
+                    "prompt": "Упор на прочность", "profile_id": "bambu-lab-p1s-pla",
+                })
+                self.assertEqual(response.status_code, 202, response.text)
+                state = client.get(f"/api/jobs/{response.json()['job_id']}").json()
+                self.assertEqual(state["status"], "review", state)
+                self.assertEqual(state["result"]["mode"], "local-api")
