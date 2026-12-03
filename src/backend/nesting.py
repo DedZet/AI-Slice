@@ -17,6 +17,7 @@ SUPPORT_RESERVE_MM = 2.
 ANGLE_ORDER = (0, 90, 180, 270, *[angle for angle in range(0, 360, 15) if angle % 90])
 BEAM_SIZE = 24
 SEARCH_SECONDS = 25
+DETAILED_OUTLINE_FACE_LIMIT = 50_000
 
 
 @dataclass
@@ -74,7 +75,13 @@ def candidates(mesh, poses, size, deadline):
         if monotonic() >= deadline:
             break
         original = np.asarray(pose["model_to_plate"])
-        outline = project(mesh, original)
+        if len(mesh.faces) > DETAILED_OUTLINE_FACE_LIMIT:
+            # A convex envelope conservatively encloses dense projections and
+            # avoids a potentially unbounded union of overlapping triangles.
+            vertices = trimesh.transform_points(mesh.vertices, original)[:, :2]
+            outline = shapely.multipoints(vertices).convex_hull
+        else:
+            outline = project(mesh, original)
         if outline.is_empty:
             continue
         reserve = SUPPORT_RESERVE_MM if pose["overhang_mm2"] > EPS else 0.
@@ -204,6 +211,70 @@ def usable_bed(profile):
     return left + margin, bottom + margin, left + width - margin, bottom + depth - margin
 
 
+def fixed_placement(mesh, part, index):
+    matrix = np.asarray(part["model_to_plate"]).copy()
+    footprint = project(mesh, matrix)
+    if footprint.is_empty:
+        raise WorkflowError("PLACEMENT_INVALID", "У детали нет контура на столе.")
+    x, y, right, top = footprint.bounds
+    matrix[:2, 3] -= [x, y]
+    reserve = SUPPORT_RESERVE_MM if part["overhang_mm2"] > EPS else 0.
+    option = Candidate(part, part.get("yaw_deg", 0), matrix, translate(footprint, -x, -y),
+                       right - x, top - y, reserve)
+    return Placement(index, option, x, y, footprint)
+
+
+def within_bed(bounds, bed, reserve):
+    left, bottom, right, top = bounds
+    return (left - reserve >= bed[0] - EPS and bottom - reserve >= bed[1] - EPS
+            and right + reserve <= bed[2] + EPS and top + reserve <= bed[3] + EPS)
+
+
+def placement_conflict(placement, others, bed):
+    reserve = placement.candidate.reserve
+    if not within_bed(placement.bounds(), bed, reserve):
+        return "PLACEMENT_OUTSIDE_BED", "Деталь с необходимым запасом выходит за рабочую область стола."
+    for other in others:
+        gap = MIN_GAP_MM + reserve + other.candidate.reserve
+        if shapely.dwithin(placement.footprint, other.footprint, gap - 1e-5):
+            return "PLACEMENT_COLLISION", f"Слишком близко к соседней детали. Требуется зазор {gap:g} мм."
+    return None
+
+
+def move_part(mesh, part, neighbors, profile, center_xy, yaw_delta, *, automatic=False):
+    matrix = np.asarray(part["model_to_plate"])
+    rotation = trimesh.transformations.rotation_matrix(math.radians(yaw_delta), [0, 0, 1])
+    rotated = rotation @ matrix
+    points = trimesh.transform_points(mesh.vertices, rotated)[:, :2]
+    low, high = points.min(axis=0), points.max(axis=0)
+    shift = np.asarray(center_xy) - (low + high) / 2
+    rotated[:2, 3] += shift
+    model_center = np.linalg.solve(matrix, [*part["center_of_mass_plate_mm"], 1.])
+    adjusted = {
+        **part, "manual_position": True, "yaw_deg": (part.get("yaw_deg", 0) + yaw_delta) % 360,
+        "model_to_plate": rotated.tolist(), "center_of_mass_plate_mm": (rotated @ model_center)[:3].tolist(),
+    }
+    bed = usable_bed(profile)
+    if not neighbors:
+        reserve = SUPPORT_RESERVE_MM if part["overhang_mm2"] > EPS else 0.
+        bounds = np.r_[low + shift, high + shift]
+        if not within_bed(bounds, bed, reserve):
+            raise WorkflowError("PLACEMENT_OUTSIDE_BED", "Деталь с необходимым запасом выходит за рабочую область стола.")
+        return {**adjusted, "bounds_xy_mm": bounds.tolist(),
+                "extents_mm": [*(high - low).tolist(), part["extents_mm"][2]]}
+    fixed = fixed_placement(mesh, adjusted, part["model_id"])
+    conflict = placement_conflict(fixed, neighbors, bed)
+    if conflict and automatic:
+        placement = next(find_placements(part["model_id"], fixed.candidate, neighbors, bed, True,
+                                         monotonic() + 2, 1), None)
+        if placement is None:
+            raise WorkflowError("PLACEMENT_NO_ROOM", "На выбранном столе не найдено свободное место для детали.")
+        return placement.report((0., 0.))
+    if conflict:
+        raise WorkflowError(*conflict)
+    return fixed.report((0., 0.))
+
+
 def pack_single(options, bed, deadline):
     size = bed[2] - bed[0], bed[3] - bed[1]
     if all(options) and sum(min(item.footprint.area for item in pool) for pool in options) <= size[0] * size[1] + EPS:
@@ -229,10 +300,11 @@ def pack_single(options, bed, deadline):
     )
 
 
-def pack_plates(models, instances, profile, assignments, preferred_plates=None):
+def pack_plates(models, instances, profile, assignments, preferred_plates=None, fixed_parts=None):
     """Pack large batches with first-fit decreasing, keeping approved pins."""
     bed = usable_bed(profile)
     preferred_plates = preferred_plates or {}
+    fixed_parts = fixed_parts or {}
     size = bed[2] - bed[0], bed[3] - bed[1]
     deadline = monotonic() + 2 * SEARCH_SECONDS
     pools = []
@@ -263,7 +335,23 @@ def pack_plates(models, instances, profile, assignments, preferred_plates=None):
     ))
     plates = {plate_id: [] for plate_id in sorted(set(assignments.values()))}
     unplaced = []
+    locked_plates = set()
+    for index, item in enumerate(instances):
+        part = fixed_parts.get(item["instance_id"])
+        if part is None:
+            continue
+        plate_id = part["plate_id"]
+        placed = plates.setdefault(plate_id, [])
+        placement = fixed_placement(models[item["model_id"]][0], part, index)
+        conflict = placement_conflict(placement, placed, bed)
+        if conflict:
+            unplaced.append({**item, "reason": conflict[1]})
+        else:
+            placed.append(placement)
+            locked_plates.add(plate_id)
     for index, item in ordered:
+        if item["instance_id"] in fixed_parts:
+            continue
         if monotonic() >= deadline:
             raise WorkflowError("LAYOUT_TIMEOUT", "Раскладка превысила лимит времени. Уменьшите размер партии.")
         pool = pools[item["model_id"]]
@@ -308,6 +396,7 @@ def pack_plates(models, instances, profile, assignments, preferred_plates=None):
     parts = [
         part_report(instances[part["model_id"]], part, plate_id)
         for plate_id, placements in plates.items() if placements
-        for part in center_layout(placements, bed)
+        for part in ([item.report((0., 0.)) for item in sorted(placements, key=lambda item: item.model_id)]
+                     if plate_id in locked_plates else center_layout(placements, bed))
     ]
     return parts, unplaced

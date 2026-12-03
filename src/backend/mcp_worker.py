@@ -13,7 +13,7 @@ import trimesh
 from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
-from contracts import ARTIFACTS, Slug, WorkflowError, job_dir, load_profile, plate_folder, process_summary, read_json, save_json
+from contracts import ARTIFACTS, MAX_BATCH_FACES, Slug, WorkflowError, job_dir, load_profile, plate_folder, process_summary, read_json, save_json
 from geometry import EPS, inspect, measure_bridges, mesh_from_stl, orientations
 from model_import import normalize_model, source_path
 from orca import run_orca, write_plate
@@ -78,7 +78,7 @@ def inspect_model(job_id: UUID) -> dict[str, Any]:
     triangles = 0
     for index, name, mesh in model_meshes(folder):
         triangles += len(active_copies(state, index)) * len(mesh.faces)
-        if triangles > 1_000_000:
+        if triangles > MAX_BATCH_FACES:
             raise WorkflowError("BATCH_TOO_COMPLEX", "Суммарный лимит партии — миллион граней с учётом копий.")
         source = source_path(folder.parent, index).stat()
         key = f"{index}-{source.st_mtime_ns}-{source.st_size}-{profile.min_wall_mm}"
@@ -117,18 +117,30 @@ def analyze_orientations(
     assignments = state.get("plate_assignments", {})
     models = {index: (name, mesh) for index, name, mesh in model_meshes(folder)}
     copies = {index: active_copies(state, index) for index in models}
-    multi = sum(map(len, copies.values())) > 1 or bool(assignments)
+    latest = state.get("result", {}).get("project", {}).get("orientation", {})
+    existing = latest.get("parts", [latest]) if latest else []
+    plate_id = state.get("isolated_upload_plate")
+    preserved, preserved_unplaced = [], []
+    if plate_id is not None:
+        preserved = existing
+        preserved_unplaced = latest.get("unplaced", [])
+        previous_ids = {item["instance_id"] for item in [*preserved, *preserved_unplaced]}
+        copies = {index: [copy for copy in selected if f"{index}-{copy}" not in previous_ids]
+                  for index, selected in copies.items()}
+        models = {index: model for index, model in models.items() if copies[index]}
+    multi = bool(preserved or preserved_unplaced or state.get("manual_instances")) or sum(map(len, copies.values())) > 1
+    singleton_upload = plate_id is not None and sum(map(len, copies.values())) == 1
     ranked = {}
     for index, (_, mesh) in models.items():
         try:
-            ranked[index] = orientations(mesh, profile, load_model_xyz, free_yaw=multi, priority=priority)
+            ranked[index] = orientations(mesh, profile, load_model_xyz, free_yaw=multi and not singleton_upload, priority=priority)
         except WorkflowError as exc:
             if not multi or exc.code != "DOES_NOT_FIT":
                 raise
             ranked[index] = []
     choices = next(iter(ranked.values()))
     if multi:
-        from nesting import MIN_GAP_MM, pack_plates
+        from nesting import MIN_GAP_MM, SUPPORT_RESERVE_MM, pack_plates
 
         indices = list(models)
         pools = [(models[index][1], ranked[index]) for index in indices]
@@ -138,14 +150,31 @@ def analyze_orientations(
             for number in copies[index]
         ]
         preferred_plates = {}
-        previous_plan = folder.parent / f"rev-{state['revision'] - 1}" / "project.json"
-        if assignments and previous_plan.is_file():
-            earlier = read_json(previous_plan)["orientation"]
+        if assignments and latest:
+            earlier = latest
             preferred_plates = {part["instance_id"]: part.get("plate_id", 1)
                                 for part in earlier.get("parts", [earlier]) if part.get("instance_id")}
-        parts, unplaced = pack_plates(pools, instances, profile, assignments, preferred_plates)
+        fixed_parts = {
+            part["instance_id"]: part for part in latest.get("parts", [latest])
+            if part.get("manual_position") and part.get("instance_id") in state.get("manual_instances", [])
+        }
+        if singleton_upload:
+            instance = instances[0]
+            capacity = np.asarray(profile.bed_size_mm[:2]) - 2 * profile.margin_mm
+            pose = next((pose for pose in choices if (
+                np.asarray(pose["extents_mm"][:2]) + (2 * SUPPORT_RESERVE_MM if pose["overhang_mm2"] > EPS else 0)
+                <= capacity + EPS
+            ).all()), None)
+            parts = [{**pose, **instance, "plate_id": plate_id}] if pose is not None else []
+            unplaced = [{**instance, "reason": f"На столе № {plate_id} не найдено допустимое положение."}] if pose is None else []
+        else:
+            target_assignments = {item["instance_id"]: assignments[item["instance_id"]] for item in instances
+                                  if item["instance_id"] in assignments}
+            parts, unplaced = pack_plates(pools, instances, profile, target_assignments, preferred_plates, fixed_parts)
         for part in [*parts, *unplaced]:
             part["model_id"] = indices[part["model_id"]]
+        parts = [*preserved, *parts]
+        unplaced = [*preserved_unplaced, *unplaced]
         choices = [{
             "id": "layout-1", "parts": parts, "minimum_gap_mm": MIN_GAP_MM,
             "unplaced": unplaced,
@@ -155,8 +184,10 @@ def analyze_orientations(
     else:
         index, (name, _) = next(iter(models.items()))
         copy = copies[index][0]
+        instance_id = f"{index}-{copy}"
         choices = [
-            {**part, "model_id": index, "instance_id": f"{index}-{copy}", "name": name, "copy_number": copy + 1, "plate_id": 1}
+            {**part, "model_id": index, "instance_id": instance_id, "name": name, "copy_number": copy + 1,
+             "plate_id": assignments.get(instance_id, 1)}
             for part in choices
         ]
     save_json(folder / "orientations.json", {"load_model_xyz": load_model_xyz, "priority": priority, "choices": choices})
@@ -201,7 +232,10 @@ def set_parameters(
 @operation
 def preview_model(job_id: UUID) -> dict[str, Any]:
     """Prepare the oriented mesh and flag risks before asking the user to approve."""
-    folder = folder_for(job_id)
+    return prepare_preview(folder_for(job_id))
+
+
+def prepare_preview(folder, reused_report=None):
     geometry = previous(folder, "geometry.json")
     project = previous(folder, "project.json")
     orientation = project["orientation"]
@@ -222,10 +256,11 @@ def preview_model(job_id: UUID) -> dict[str, Any]:
             mesh = sources[part.get("model_id", 0)].copy()
             matrix = np.asarray(part["model_to_plate"])
             mesh.apply_transform(matrix)
-            key = (part.get("model_id", 0), tuple(matrix[:3, :3].ravel()))
-            if key not in bridge_cache:
-                bridge_cache[key] = measure_bridges(mesh, profile)
-            bridges.append(bridge_cache[key])
+            if reused_report is None:
+                key = (part.get("model_id", 0), tuple(matrix[:3, :3].ravel()))
+                if key not in bridge_cache:
+                    bridge_cache[key] = measure_bridges(mesh, profile)
+                bridges.append(bridge_cache[key])
             meshes.append(mesh)
         write_plate(directory / "plate.3mf", meshes)
         trimesh.util.concatenate(meshes).export(directory / "preview.stl")
@@ -246,6 +281,12 @@ def preview_model(job_id: UUID) -> dict[str, Any]:
                 fingerprint.update(hashlib.file_digest(stream, "sha256").digest())
         fingerprint.update(json.dumps(project["bed_type"]).encode())
         save_json(directory / "plate-fingerprint.json", fingerprint.hexdigest())
+    plates = [
+        {"id": plate_id, "instance_count": len(plate_parts[plate_id]), "preview_parts": preview_parts[plate_id]}
+        for plate_id in sorted(plate_parts)
+    ]
+    if reused_report is not None:
+        return {**reused_report, "plates": plates}
     warnings = []
     if geometry["thin_wall_samples"]:
         warnings.append({
@@ -278,10 +319,7 @@ def preview_model(job_id: UUID) -> dict[str, Any]:
             "consequence": "Провисание зависит от параметров и материала.",
             "action": "Проверьте мосты и поддержки в результате нарезки.",
         })
-    return {"risks": [warning["reason"] for warning in warnings], "warnings": warnings, "bridge": bridge, "plates": [
-        {"id": plate_id, "instance_count": len(plate_parts[plate_id]), "preview_parts": preview_parts[plate_id]}
-        for plate_id in sorted(plate_parts)
-    ]}
+    return {"risks": [warning["reason"] for warning in warnings], "warnings": warnings, "bridge": bridge, "plates": plates}
 
 
 @operation

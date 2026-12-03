@@ -3,7 +3,7 @@ import numpy as np
 import shapely
 import trimesh
 
-from contracts import Profile, WorkflowError
+from contracts import MAX_MODEL_FACES, Profile, WorkflowError
 from wall_analysis import measure_walls
 
 try:
@@ -22,7 +22,7 @@ def mesh_from_stl(path):
     except (ValueError, OSError, TypeError, IndexError, OverflowError) as exc:
         raise WorkflowError("INVALID_STL", "Не удалось прочитать STL.") from exc
     if (
-        not 4 <= len(mesh.faces) <= 250_000
+        not 4 <= len(mesh.faces) <= MAX_MODEL_FACES
         or not np.isfinite(mesh.vertices).all()
         or np.abs(mesh.vertices).max() > 100_000
     ):
@@ -30,11 +30,84 @@ def mesh_from_stl(path):
     mesh.merge_vertices()
     mesh.update_faces(mesh.nondegenerate_faces() & mesh.unique_faces())
     mesh.remove_unreferenced_vertices()
+    if not mesh.is_watertight:
+        stitch_collinear_edges(mesh)
     if mesh.is_watertight and mesh.is_winding_consistent and mesh.volume < 0:
         mesh.invert()
-    if len(mesh.faces) < 4 or not mesh.is_volume or not single_shell(mesh):
+    if not 4 <= len(mesh.faces) <= MAX_MODEL_FACES or not mesh.is_volume or not single_shell(mesh):
         raise WorkflowError("INVALID_MESH", "Требуется одна замкнутая сетка с положительным объёмом.")
     return mesh
+
+
+def stitch_collinear_edges(mesh):
+    """Split edges at existing vertices of collapsed boundary loops."""
+    counts = np.bincount(mesh.edges_unique_inverse)
+    if counts.max(initial=0) > 2 or not 1 <= np.count_nonzero(counts == 1) <= 256:
+        return
+    boundary = counts[mesh.edges_unique_inverse] == 1
+    owners = {(int(start), int(end)): int(face)
+              for (start, end), face in zip(mesh.edges[boundary], mesh.edges_face[boundary], strict=True)}
+    neighbors = {}
+    for start, end in owners:
+        neighbors.setdefault(start, []).append(end)
+        neighbors.setdefault(end, []).append(start)
+    if any(len(ends) != 2 for ends in neighbors.values()):
+        return
+
+    pending = set(neighbors)
+    splits = {}
+    tolerance = 1e-6
+    while pending:
+        stack = [pending.pop()]
+        loop = []
+        while stack:
+            vertex = stack.pop()
+            loop.append(vertex)
+            for other in neighbors[vertex]:
+                if other in pending:
+                    pending.remove(other)
+                    stack.append(other)
+        vertices = mesh.vertices[loop]
+        relative = vertices - vertices[0]
+        direction = relative[np.argmax(np.linalg.norm(relative, axis=1))]
+        direction = direction / np.linalg.norm(direction)
+        positions = relative @ direction
+        if np.max(np.linalg.norm(relative - positions[:, None] * direction, axis=1)) > tolerance:
+            return
+        parameters = dict(zip(loop, positions, strict=True))
+        for start in loop:
+            for end in neighbors[start]:
+                if (start, end) not in owners:
+                    continue
+                a, b = parameters[start], parameters[end]
+                inside = [vertex for vertex in loop if min(a, b) + tolerance < parameters[vertex] < max(a, b) - tolerance]
+                if inside:
+                    inside.sort(key=parameters.get, reverse=a > b)
+                    splits.setdefault(owners[start, end], []).append((start, end, inside))
+
+    if not splits:
+        return
+    faces = mesh.faces.tolist()
+    for index, edges in splits.items():
+        triangles = [faces[index]]
+        for start, end, inside in edges:
+            for face_index, triangle in enumerate(triangles):
+                if start in triangle and end in triangle:
+                    break
+            else:
+                # This can only occur if malformed adjacency invalidated an original edge.
+                return
+            pivot = triangle.index(start)
+            opposite = triangle[(pivot + 2) % 3]
+            if triangle[(pivot + 1) % 3] != end:
+                return
+            points = [start, *inside, end]
+            triangles[face_index:face_index + 1] = [
+                [left, right, opposite] for left, right in zip(points, points[1:])
+            ]
+        faces[index] = triangles[0]
+        faces.extend(triangles[1:])
+    mesh.faces = faces
 
 
 def single_shell(mesh):

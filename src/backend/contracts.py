@@ -22,6 +22,9 @@ PROFILES = configured_path("PROFILES_ROOT", "profiles")
 ARTIFACTS = ("result.gcode.3mf", "result.gcode")
 MAX_MODELS = 80
 MAX_INSTANCES = 120
+WARN_MODEL_FACES = 250_000
+MAX_MODEL_FACES = 700_000
+MAX_BATCH_FACES = 1_000_000
 
 
 def plate_folder(revision_folder: Path, plate_id: int) -> Path:

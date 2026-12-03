@@ -14,8 +14,8 @@ type PreviewProps = {
   highlighted?: string
 }
 
-const baseColor = 0x287561
-const selectedColor = 0xb86521
+const baseColor = 0x5aded1
+const selectedColor = 0xffb565
 
 export default function ModelPreview({ url, bedOrigin, bedSize, parts, highlighted }: PreviewProps) {
   const host = useRef<HTMLDivElement>(null)
@@ -49,7 +49,7 @@ export default function ModelPreview({ url, bedOrigin, bedSize, parts, highlight
     renderer.domElement.setAttribute('aria-label', 'Вращаемая 3D-модель')
     element.append(renderer.domElement)
     const scene = new Scene()
-    scene.background = new Color(0xe8f0eb)
+    scene.background = new Color(0x132136)
     scene.add(new AmbientLight(0xffffff, 1.7))
     const light = new DirectionalLight(0xffffff, 2.4)
     light.position.set(4, -5, 8)
@@ -63,7 +63,7 @@ export default function ModelPreview({ url, bedOrigin, bedSize, parts, highlight
     controls.maxDistance = 10
     controls.target.set(0, 0, .35)
     controls.update()
-    const grid = new GridHelper(hasBed ? 1 : 3, 18, 0x719486, 0xa9c0b4)
+    const grid = new GridHelper(hasBed ? 1 : 3, 18, 0x62819c, 0x3c546f)
     grid.rotation.x = Math.PI / 2
     grid.position.z = -.003
     scene.add(grid)

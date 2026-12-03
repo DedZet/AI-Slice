@@ -2,9 +2,11 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import './App.css'
 const ModelPreview = lazy(() => import('./ModelPreview'))
+const PlateWorkspace = lazy(() => import('./PlateWorkspace'))
+const ToolpathPreview = lazy(() => import('./ToolpathPreview'))
 
 type Profile = { id: string; printer: string; material: string }
-type Status = 'queued' | 'running' | 'review' | 'slicing' | 'approved' | 'failed'
+type Status = 'queued' | 'running' | 'awaiting_complexity' | 'review' | 'slicing' | 'approved' | 'failed' | 'cancelled'
 type ChatMessage = { role: 'user' | 'assistant'; content: string }
 type Metrics = { estimated_seconds: number | null; filament_g: number | null; filament_mm: number | null }
 type Plate = {
@@ -12,7 +14,11 @@ type Plate = {
   processing_seconds?: number
   preview_parts?: { id: string; faces: number }[]
 }
-type Instance = { model_id: number; name: string; instance_id?: string; copy_number?: number; plate_id?: number }
+type Instance = {
+  model_id: number; name: string; instance_id?: string; copy_number?: number; plate_id?: number
+  bounds_xy_mm?: [number, number, number, number]; manual_position?: boolean
+}
+type PlacementChange = { instance_id: string; plate_id?: number; x_mm: number; y_mm: number; rotation_deg: number }
 type RevisionChange = {
   prompt: string; profile_id?: string; model_counts?: number[]
   plate_assignments?: Record<string, number>; excluded_instances?: string[]
@@ -68,12 +74,17 @@ type Job = {
   status: Status
   step?: string
   prompt: string
+  layout_editable?: boolean
+  activity?: string
+  reserved_plate_ids?: number[]
+  complexity_warning?: { model_id: number; name: string; faces: number }[]
   error?: { code: string; message: string }
   result?: Result
   artifacts?: string[]
 }
 
 const stages: Record<string, string> = {
+  check_complexity: 'Проверка количества треугольников',
   inspect_model: 'Анализ сетки',
   analyze_orientations: 'Подбор ориентации',
   set_parameters: 'Выбор настроек печати',
@@ -109,18 +120,72 @@ function ProfileOptions({ profiles }: { profiles: Profile[] }) {
   ))
 }
 
-function PrintReport({ result, jobId, assignments, onMove, onRemove }: {
+function PlacementEditor({ part, center, busy, onSave }: {
+  part: Instance & { instance_id: string }; center: [number, number]; busy: boolean
+  onSave: (change: PlacementChange) => Promise<void>
+}) {
+  const [error, setError] = useState('')
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setError('')
+    const form = new FormData(event.currentTarget)
+    try {
+      await onSave({
+        instance_id: part.instance_id, x_mm: Number(form.get('x_mm')),
+        y_mm: Number(form.get('y_mm')), rotation_deg: Number(form.get('rotation_deg')),
+      })
+    } catch (reason) {
+      setError((reason as Error).message)
+    }
+  }
+  return (
+    <form className="placement-form" onSubmit={submit}>
+      <h3>Положение детали · {part.name}{part.copy_number ? ` № ${part.copy_number}` : ''}</h3>
+      <p>Координаты центра габаритов детали на столе. Поворот выполняется вокруг оси Z.</p>
+      <div className="placement-fields">
+        <label>X, мм<input name="x_mm" type="number" step="any" required defaultValue={Number(center[0].toFixed(4))} disabled={busy} /></label>
+        <label>Y, мм<input name="y_mm" type="number" step="any" required defaultValue={Number(center[1].toFixed(4))} disabled={busy} /></label>
+        <label>Доворот, °<input name="rotation_deg" type="number" step="any" min={-360} max={360} required defaultValue={0} disabled={busy} /></label>
+      </div>
+      <button disabled={busy}>{busy ? 'Проверяем положение…' : 'Применить положение'}</button>
+      {error && <p role="alert">{error}</p>}
+    </form>
+  )
+}
+
+function projectPlates(result: Result, reserved: number[] = []): Plate[] {
+  const occupied = result.plates ?? [{ id: 1, instance_count: result.project.orientation.parts?.length ?? 1 }]
+  return [...occupied, ...reserved.filter(id => !occupied.some(plate => plate.id === id))
+    .map(id => ({ id, instance_count: 0 }))].sort((a, b) => a.id - b.id)
+}
+
+function PrintReport({ result, jobId, busy, stale, reserved, onMove, onRemove, onPosition, onEmptyPlate, onAssign }: {
   result: Result; jobId: string; assignments?: Record<string, number>
-  onMove?: (instance: string, plate: number | null) => void
+  reserved?: number[]
+  busy: boolean
+  stale: boolean
+  onMove?: (instance: string, plate: number | null, label: string) => void
+  onAssign?: (instance: string, plate: number) => void
   onRemove?: (instance: string) => void
+  onPosition?: (change: PlacementChange) => Promise<void>
+  onEmptyPlate?: (id: number, add: boolean) => Promise<boolean>
 }) {
   const { metrics, project, geometry } = result
   const { unplaced, model_id, name } = project.orientation
   const parts = project.orientation.parts ?? (model_id !== undefined && name ? [{ ...project.orientation, model_id, name }] : [])
-  const plates: Plate[] = result.plates ?? [{ id: 1, instance_count: parts.length || 1 }]
+  const plates = projectPlates(result, reserved)
   const [selected, setSelected] = useState(plates[0]?.id)
-  const [highlighted, setHighlighted] = useState<string>()
+  const [highlighted, setHighlighted] = useState<string | undefined>(parts[0]?.instance_id)
+  const [layoutRevision, setLayoutRevision] = useState<number>()
   const current = plates.find(plate => plate.id === selected) ?? plates[0]
+  const part = parts.find(item => item.instance_id && item.instance_id === highlighted)
+  const bounds = part?.bounds_xy_mm
+  const [bedX, bedY] = project.bed_origin_mm ?? [0, 0]
+  const [bedWidth, bedDepth] = project.bed_size_mm ?? [0, 0]
+  const center: [number, number] = bounds
+    ? [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2]
+    : [bedX + bedWidth / 2, bedY + bedDepth / 2]
+  const showToolpaths = !stale && !!current?.metrics && layoutRevision !== result.revision
   const newPlate = Array.from({ length: MAX_INSTANCES }, (_, index) => index + 1)
     .find(id => !plates.some(plate => plate.id === id))
   return (
@@ -132,43 +197,75 @@ function PrintReport({ result, jobId, assignments, onMove, onRemove }: {
       {unplaced && unplaced.length > 0 && <div role="alert">
         <strong>Детали без стола</strong>
         <ul>{unplaced.map(item => <li key={item.instance_id}>{item.name} · № {item.copy_number}. {item.reason}
+          {onAssign && item.instance_id && <select aria-label={`Назначить стол для ${item.name}`} value=""
+            onChange={event => item.instance_id && onAssign(item.instance_id, Number(event.target.value))}>
+            <option value="" disabled>Выберите стол</option>
+            {plates.map(p => <option value={p.id} key={p.id}>Стол {p.id}</option>)}
+            {newPlate !== undefined && <option value={newPlate}>Новый стол</option>}
+          </select>}
           {onRemove && item.instance_id && <button type="button" className="secondary"
             onClick={() => item.instance_id && onRemove(item.instance_id)}>Исключить</button>}
         </li>)}</ul>
         <p>Измените профиль, количество экземпляров или размещение перед нарезкой.</p>
       </div>}
       <div className="plate-workspace">
-        {plates.length > 0 && <nav className="plate-tree" aria-label="Столы печати">
+        {(plates.length > 0 || onEmptyPlate) && <nav className="plate-tree" aria-label="Столы печати">
           <strong>Столы · {plates.length}</strong>
-          {plates.map(plate => <details key={plate.id} open={plate.id === current?.id}>
-            <summary onClick={() => { setSelected(plate.id); setHighlighted(undefined) }}>Стол {plate.id} · {plate.instance_count}</summary>
-            <ul>{parts.filter(part => (part.plate_id ?? 1) === plate.id).map(part => (
-              <li key={part.instance_id ?? part.model_id}>
-                {part.instance_id && plate.preview_parts ? <button type="button" className="part-selector"
-                  aria-pressed={highlighted === part.instance_id} onClick={() => {
+          {onEmptyPlate && <button className="secondary plate-action" type="button" disabled={busy || newPlate === undefined}
+            onClick={async () => {
+              if (newPlate !== undefined && await onEmptyPlate(newPlate, true)) {
+                setSelected(newPlate)
+                setHighlighted(undefined)
+              }
+            }}>Добавить пустой стол</button>}
+          {plates.map(plate => <section key={plate.id} className="plate-group">
+            <button type="button" className="bed-selector" aria-pressed={plate.id === current?.id}
+              onClick={() => { setSelected(plate.id); setHighlighted(parts.find(item => (item.plate_id ?? 1) === plate.id)?.instance_id) }}>
+              Стол {plate.id} · {plate.instance_count || 'пустой'}</button>
+            {!plate.instance_count && onEmptyPlate && <button className="secondary" type="button" disabled={busy}
+              onClick={() => void onEmptyPlate(plate.id, false)}>Удалить пустой стол</button>}
+            <ul>{parts.filter(item => (item.plate_id ?? 1) === plate.id).map(item => (
+              <li key={item.instance_id ?? item.model_id}>
+                {item.instance_id ? <button type="button" className="part-selector"
+                  aria-pressed={highlighted === item.instance_id} onClick={() => {
                     setSelected(plate.id)
-                    setHighlighted(highlighted === part.instance_id ? undefined : part.instance_id)
-                  }}>{part.name}{part.copy_number ? ` · № ${part.copy_number}` : ''}</button>
-                  : part.name}
-                {onMove && part.instance_id && <select aria-label={`Переместить ${part.name} №${part.copy_number}`}
-                  value={assignments?.[part.instance_id] ?? ''}
-                  onChange={event => part.instance_id && onMove(part.instance_id, event.target.value ? Number(event.target.value) : null)}>
+                    setLayoutRevision(current?.metrics ? result.revision : undefined)
+                    setHighlighted(item.instance_id)
+                  }}>{item.name}{item.copy_number ? ` · № ${item.copy_number}` : ''}</button>
+                  : item.name}
+                {item.manual_position && <small className="manual-position">Ручное положение</small>}
+                {onMove && item.instance_id && <select aria-label={`Переместить ${item.name} №${item.copy_number}`}
+                  value={item.plate_id ?? 1}
+                  onChange={event => {
+                    if (!item.instance_id) return
+                    const target = event.target.value ? Number(event.target.value) : null
+                    onMove(item.instance_id, target, `Перенос «${item.name}» (экз. ${item.copy_number ?? 1}) на ${target === newPlate ? 'новый стол' : 'стол'} № ${target}.`)
+                  }}>
                   <option value="">Автоматически</option>
                   {plates.map(target => <option key={target.id} value={target.id}>Стол {target.id}</option>)}
-                  {newPlate !== undefined && <option value={newPlate}>Новый стол</option>}
+                  {newPlate !== undefined && <option value={newPlate}>Перенести на новый стол</option>}
                 </select>}
-                {onRemove && part.instance_id && <button type="button" className="secondary"
-                  onClick={() => part.instance_id && onRemove(part.instance_id)}>Убрать экземпляр</button>}
+                {onRemove && item.instance_id && <button type="button" className="secondary"
+                  onClick={() => item.instance_id && onRemove(item.instance_id)}>Убрать экземпляр</button>}
               </li>
             ))}</ul>
-          </details>)}
+          </section>)}
         </nav>}
         <div className="plate-preview">
-          {result.revision && current && <Suspense fallback={<p>Загрузка 3D-предпросмотра…</p>}>
-            <ModelPreview key={`${result.revision}-${current.id}`} url={`/api/jobs/${jobId}/preview/${result.revision}.stl?plate=${current.id}`}
-              bedOrigin={project.bed_origin_mm} bedSize={project.bed_size_mm}
-              parts={current.preview_parts} highlighted={highlighted} />
+          {current && <div className="preview-tabs" aria-label="Режим предпросмотра">
+            <button type="button" className="secondary" aria-pressed={!showToolpaths} onClick={() => setLayoutRevision(current?.metrics ? result.revision : undefined)}>Раскладка 3D</button>
+            <button type="button" className="secondary" disabled={stale || !current.metrics} title={current.metrics ? undefined : "Слои появятся после нарезки этого стола"} aria-pressed={showToolpaths} onClick={() => setLayoutRevision(undefined)}>Слои G-code</button>
+          </div>}
+          {current?.instance_count === 0 && <p>Стол {current.id} пуст. Перенесите на него экземпляр или выберите его при добавлении файлов.</p>}
+          {result.revision && plates.length > 0 && <Suspense fallback={<p>Загрузка предпросмотра…</p>}>
+            {showToolpaths ? <ToolpathPreview key={`${result.revision}-${current.id}`} plate={current.id} url={`/api/jobs/${jobId}/toolpaths/${result.revision}/${current.id}`}
+              bedOrigin={project.bed_origin_mm} bedSize={project.bed_size_mm} />
+              : <PlateWorkspace url={`/api/jobs/${jobId}/preview/${result.revision}.stl`} plates={plates}
+                origin={project.bed_origin_mm} bedSize={project.bed_size_mm} selected={highlighted} busy={busy}
+                onSelect={(plate, id) => { setSelected(plate); setHighlighted(id) }} onMove={onPosition} />}
           </Suspense>}
+          {!showToolpaths && onPosition && part?.instance_id && <PlacementEditor key={`${result.revision}:${part.instance_id}`}
+            part={{ ...part, instance_id: part.instance_id }} center={center} busy={busy} onSave={onPosition} />}
           {current?.metrics && <p>Стол {current.id} · <Measure value={current.metrics.estimated_seconds === null ? null : current.metrics.estimated_seconds / 60} unit="мин" />
             {' · '}<Measure value={current.metrics.filament_g} unit="г" /></p>}
           {current?.reused_from_revision && <p>Использован G-code версии {current.reused_from_revision}.</p>}
@@ -223,6 +320,7 @@ export default function App() {
   const [job, setJob] = useState<Job>()
   const [error, setError] = useState('')
   const [pending, setPending] = useState(false)
+  const [moving, setMoving] = useState('')
   const [files, setFiles] = useState<{ file: File; count: number }[]>([])
   const [previewUrl, setPreviewUrl] = useState<string>()
   const [previewing, setPreviewing] = useState(false)
@@ -230,16 +328,33 @@ export default function App() {
   const [savedJobId] = useState(() => new URLSearchParams(location.search).get('job'))
   const [restoring, setRestoring] = useState(!!savedJobId)
   const composer = useRef<HTMLFormElement>(null)
+  const [addFiles, setAddFiles] = useState<File[]>([])
+  const uploadedRevision = useRef<number | null>(null)
+  const [uploadPlate, setUploadPlate] = useState<string>()
   const live = job?.status === 'queued' || job?.status === 'running' || job?.status === 'slicing'
   const jobId = job?.job_id
-  const canEdit = !!job && !pending && ['review', 'approved'].includes(job.status)
+  const editable = !!job && ['review', 'approved'].includes(job.status)
+  const layoutEditable = editable || !!(job?.status === 'failed' && job.layout_editable)
+  const canEdit = editable && !pending
+  const awaitingComplexity = job?.status === 'awaiting_complexity'
+  const lastPlan = job?.result && (job.status === 'failed' || awaitingComplexity || live) && job.result.revision !== job.revision
+  const uploadPlates = job?.result ? projectPlates(job.result, job.reserved_plate_ids) : []
+  const uploadTarget = uploadPlate === '' || uploadPlates.some(plate => String(plate.id) === uploadPlate)
+    ? uploadPlate : String(uploadPlates.find(plate => !plate.instance_count)?.id ?? '')
+
+  useEffect(() => {
+    if (job?.status === 'review' && job.result?.revision === uploadedRevision.current) {
+      uploadedRevision.current = null
+      setAddFiles([])
+    }
+  }, [job?.result?.revision, job?.status])
 
   useEffect(() => () => {
     if (previewUrl) URL.revokeObjectURL(previewUrl)
   }, [previewUrl])
 
-  function chooseFiles(incoming: FileList, append = false) {
-    const next = [...(append ? files : []), ...Array.from(incoming, file => ({ file, count: 1 }))]
+  function chooseFiles(incoming: FileList) {
+    const next = [...files, ...Array.from(incoming, file => ({ file, count: 1 }))]
     if (next.length > MAX_FILES) {
       setError(`За один раз можно загрузить до ${MAX_FILES} файлов.`)
       return
@@ -343,7 +458,7 @@ export default function App() {
     }
   }
 
-  async function update(action: 'approve' | 'revise', change?: RevisionChange) {
+  async function update(action: 'approve' | 'revise' | 'complexity', change?: RevisionChange | { accept: boolean }) {
     if (!job) return
     setPending(true)
     setError('')
@@ -360,15 +475,47 @@ export default function App() {
     }
   }
 
+  async function savePlacement(change: PlacementChange | { instance_id: string; plate_id: number }) {
+    if (!job) return
+    setPending(true)
+    setError('')
+    try {
+      setJob(await api<Job>(`/api/jobs/${job.job_id}/placement`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revision: job.revision, ...change }),
+      }))
+    } finally {
+      setPending(false)
+    }
+  }
+
+  async function transferPart(instance_id: string, plate_id: number, label: string) {
+    setMoving(label)
+    try {
+      await savePlacement({ instance_id, plate_id })
+    } catch (reason) {
+      setError((reason as Error).message)
+    } finally {
+      setMoving('')
+    }
+  }
+
   async function addModels(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!job) return
     const form = new FormData(event.currentTarget)
+    if (!addFiles.length) return
+    form.delete('model')
+    for (const file of addFiles) form.append('model', file)
     form.set('revision', String(job.revision))
+    if (!form.get('plate_id')) form.delete('plate_id')
     setPending(true)
     setError('')
     try {
-      setJob(await api<Job>(`/api/jobs/${job.job_id}/models`, { method: 'POST', body: form }))
+      const current = await api<Job>(`/api/jobs/${job.job_id}/models`, { method: 'POST', body: form })
+      uploadedRevision.current = current.revision
+      setJob(current)
     } catch (err) {
       setError((err as Error).message)
     } finally {
@@ -376,37 +523,84 @@ export default function App() {
     }
   }
 
+  async function changeEmptyPlate(plate_id: number, add: boolean) {
+    if (!job) return false
+    setPending(true)
+    setError('')
+    try {
+      setJob(await api<Job>(`/api/jobs/${job.job_id}/plates`, {
+        method: add ? 'POST' : 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ revision: job.revision, plate_id }),
+      }))
+      if (add) setUploadPlate(String(plate_id))
+      return true
+    } catch (reason) {
+      setError((reason as Error).message)
+      return false
+    } finally {
+      setPending(false)
+    }
+  }
+
   return (
     <main className="workspace">
-      <header><h1>AI-SLICE</h1><p>Подготовка модели к FDM-печати</p>
-        {job && !pending && !live && <button type="button" className="secondary" onClick={() => {
+      <header className="app-header"><div className="brand-mark" aria-hidden="true">▱</div><div><h1>AI-SLICE</h1><p>Студия подготовки к 3D-печати</p></div>
+        {job && !pending && !live && !awaitingComplexity && <button type="button" className="secondary" onClick={() => {
           const url = new URL(location.href)
           url.searchParams.delete('job')
           history.replaceState(null, '', url)
+          setAddFiles([])
           setJob(undefined)
           setFiles([])
           setPreviewUrl(undefined)
           setError('')
+          setUploadPlate(undefined)
           composer.current?.reset()
         }}>Новый проект</button>}
       </header>
       {restoring && <p role="status">Открываем проект…</p>}
       {job && <section className="conversation" aria-label="Диалог">
-        {job.history?.map((message, index) => (
+        {!!job.history?.length && <details className="revision-history"><summary>История правок</summary>{job.history.map((message, index) => (
           <p className={message.role === 'user' ? 'user-message' : 'assistant-message'} key={index}>{message.content}</p>
-        ))}
-        <p className="user-message">{job.prompt}</p>
+        ))}</details>}
+        <p className="user-message">{job.activity ?? job.prompt}</p>
+        {moving && <><p className="user-message">{moving}</p><p role="status">Переносим деталь…</p></>}
         {job.models && job.models.length > 1 && <p>Файлы моделей · {job.models.join(', ')}</p>}
         {live && <p role="status">{job.step ? stages[job.step] : 'Задача в очереди'}</p>}
         {job.error && <p role="alert">{job.error.message} ({job.error.code})</p>}
-        {job.result && (job.result.revision === job.revision || job.status === 'approved') && <PrintReport
-          key={`report:${job.job_id}:${job.result.revision}`} result={job.result} jobId={job.job_id} assignments={job.plate_assignments}
-          onMove={canEdit ? (instance, plate) => {
+        {awaitingComplexity && <section className="notice notice-warning" aria-label="Подтверждение сложности сетки">
+          <h3>Большое количество треугольников</h3>
+          <p>Подготовка этих моделей может занять больше времени и памяти.</p>
+          <ul>{job.complexity_warning?.map(model =>
+            <li key={model.model_id}>{model.name} · {model.faces.toLocaleString('ru-RU')} треугольников</li>)}</ul>
+          <div className="preview-tabs">
+            <button type="button" disabled={pending} onClick={() => void update('complexity', { accept: true })}>
+              Продолжить подготовку
+            </button>
+            <button type="button" className="secondary" disabled={pending}
+              onClick={() => void update('complexity', { accept: false })}>
+              {job.result ? 'Вернуться к предыдущей версии' : 'Вернуться к загрузке'}
+            </button>
+          </div>
+        </section>}
+        {lastPlan && <p>Показана последняя рабочая раскладка.</p>}
+        {job.result && (job.result.revision === job.revision || lastPlan) && <PrintReport
+          key={`report:${job.job_id}`} result={job.result} jobId={job.job_id}
+          stale={!!lastPlan}
+          reserved={job.reserved_plate_ids} onEmptyPlate={layoutEditable ? changeEmptyPlate : undefined}
+          busy={pending} onPosition={layoutEditable ? savePlacement : undefined}
+          onMove={!pending && layoutEditable ? (instance, plate, label) => {
+            if (plate !== null) {
+              void transferPart(instance, plate, label)
+              return
+            }
             const plate_assignments = { ...job.plate_assignments }
-            if (plate === null) delete plate_assignments[instance]
-            else plate_assignments[instance] = plate
+            delete plate_assignments[instance]
             void update('revise', { prompt: job.prompt, plate_assignments })
           } : undefined}
+          onAssign={canEdit ? (instance, plate) => void update('revise', { prompt: job.prompt,
+            plate_assignments: { ...job.plate_assignments, [instance]: plate } }) : undefined}
           onRemove={canEdit ? instance => {
             const plate_assignments = { ...job.plate_assignments }
             delete plate_assignments[instance]
@@ -448,15 +642,37 @@ export default function App() {
         {job.artifacts && <div className="downloads">{job.artifacts.map(name =>
           <a key={name} href={`/api/jobs/${job.job_id}/artifacts/${name}`}>Скачать {name}</a>,
         )}</div>}
-        {canEdit && <form className="revision-form" onSubmit={addModels}>
-          <label>Добавить файлы в проект<input type="file" name="model" accept=".stl,.3mf,.step,.stp" multiple required /></label>
-          <button type="submit" className="secondary">Добавить и переразместить</button>
+        {job.result && <form key={job.job_id} className="revision-form" onSubmit={addModels}
+          hidden={!editable && job.status !== 'failed'}>
+          <h3>Добавить детали в проект</h3>
+          <label className="upload-zone" onDragOver={e => e.preventDefault()} onDrop={e => {
+            e.preventDefault()
+            if (!pending) setAddFiles([...addFiles, ...Array.from(e.dataTransfer.files)])
+          }}>
+            Выбрать или перетащить модели
+            <input className="upload-input" type="file" name="model" accept=".stl,.3mf,.step,.stp" multiple disabled={pending}
+              onChange={e => {
+                setAddFiles([...addFiles, ...Array.from(e.target.files ?? [])])
+                e.target.value = ''
+              }} />
+          </label>
+          {addFiles.length > 0 && <ul className="upload-list">{addFiles.map((file, i) => <li key={i}>
+            <span>{file.name}</span><button type="button" className="secondary" disabled={pending}
+              onClick={() => setAddFiles(addFiles.filter((_, n) => n !== i))}>Убрать</button>
+          </li>)}</ul>}
+          <label>Стол для новых моделей<select name="plate_id" value={uploadTarget}
+            onChange={event => setUploadPlate(event.target.value)}>
+            <option value="">Автоматически</option>
+            {uploadPlates.map(plate =>
+              <option value={plate.id} key={plate.id}>Стол {plate.id}{plate.instance_count ? '' : ' · пустой'}</option>)}
+          </select></label>
+          <button type="submit" className="secondary" disabled={pending || !addFiles.length}>Добавить файлы</button>
         </form>}
       </section>}
-      <form ref={composer} onSubmit={submit} className="composer" hidden={restoring || (!!job && !(
-        job.status === 'approved' || job.status === 'failed' || (job.status === 'review' && !job.result?.revision)
-      ))}>
+      <form ref={composer} onSubmit={submit} className="composer"
+        hidden={restoring || (!!job && ((job.status !== 'failed' && job.status !== 'cancelled') || !!job.result))}>
         <fieldset disabled={pending || live}>
+          <h2>Новый проект печати</h2>
           <label>Профиль принтера и материала
             <select name="profile_id" required value={profileId} onChange={event => setProfileId(event.target.value)}>
               {!profiles.length && <option value="">{loadingProfiles ? 'Загрузка профилей…' : 'Нет доступных профилей'}</option>}
@@ -465,12 +681,17 @@ export default function App() {
           </label>
           <label className="upload-zone" onDragOver={event => event.preventDefault()} onDrop={event => {
             event.preventDefault()
-            if (!pending && !live && !previewing) chooseFiles(event.dataTransfer.files, true)
+            if (!pending && !live && !previewing) chooseFiles(event.dataTransfer.files)
           }}>
             Модели STL, 3MF или STEP
             <span>Перетащите файлы сюда или выберите их</span>
-            <input type="file" name="model" accept=".stl,.3mf,.step,.stp" multiple disabled={previewing}
-              onChange={event => event.target.files && chooseFiles(event.target.files)} />
+            <input className="upload-input" type="file" name="model" accept=".stl,.3mf,.step,.stp" multiple disabled={previewing}
+              aria-label="Выбрать файлы" onChange={event => {
+                if (event.target.files?.length) chooseFiles(event.target.files)
+                event.target.value = ''
+              }} />
+            <span className="upload-choice">Выбрать файлы</span>
+            <span aria-live="polite">{files.length ? `Добавлено файлов: ${files.length}` : 'Файлы пока не добавлены'}</span>
           </label>
           {files.length > 0 && <ul className="upload-list">{files.map(({ file, count }, index) => <li key={index}>
             <span>{file.name}</span>

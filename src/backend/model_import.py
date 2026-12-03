@@ -7,17 +7,37 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZipFile
 
-from contracts import WorkflowError
+from contracts import MAX_MODEL_FACES, WorkflowError
 
 INPUT_SUFFIXES = {".stl", ".3mf", ".step", ".stp"}
 MAX_3MF_EXPANDED = 128 * 1024**2
-MAX_FACES = 250_000
 IMPORT_TIMEOUT = 60
 
 
 def source_path(folder, index, suffix=".stl"):
     stem = "source" if index == 0 else f"source-{index + 1}"
     return folder / f"{stem}{suffix}"
+
+
+def stl_face_count(path):
+    with path.open("rb") as stream:
+        header = stream.read(84)
+        if len(header) == 84:
+            count = int.from_bytes(header[80:84], "little")
+            if stream.seek(0, os.SEEK_END) == 84 + 50 * count:
+                return count
+        if header.lstrip().lower().startswith(b"solid"):
+            stream.seek(0)
+            return sum(line.lstrip().partition(b" ")[0].lower() == b"facet"
+                       or line.lstrip().lower().startswith(b"facet\t") for line in stream)
+    raise WorkflowError("INVALID_STL", "Не удалось прочитать STL.")
+
+
+def check_stl_size(path):
+    count = stl_face_count(path)
+    if count > MAX_MODEL_FACES:
+        raise WorkflowError("MODEL_TOO_COMPLEX", f"Сетка содержит {count:,} треугольников. Максимум — 700 000.".replace(",", " "))
+    return count
 
 
 def validate_3mf(path):
@@ -92,8 +112,7 @@ def normalize_model(source, target):
                 raise WorkflowError("MULTIPLE_SOLIDS", "Загрузите одну деталь в каждом файле. Отдельные детали можно выбрать одной партией.")
             if result.returncode != 0 or not converted or not converted[0].is_file():
                 raise WorkflowError("MODEL_IMPORT_FAILED", f"Не удалось извлечь геометрию из {source.suffix[1:].upper()}.")
-            if converted[0].stat().st_size > 84 + 50 * MAX_FACES:
-                raise WorkflowError("MODEL_TOO_COMPLEX", "После импорта сетка превышает лимит в 250 000 треугольников.")
+            check_stl_size(converted[0])
             converted[0].replace(target)
     except subprocess.TimeoutExpired as exc:
         raise WorkflowError("MODEL_IMPORT_TIMEOUT", "Истекло время преобразования модели.") from exc
