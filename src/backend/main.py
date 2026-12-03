@@ -35,12 +35,17 @@ async def lifespan(app: FastAPI):
         state = read_json(path)
         if state["status"] in {"uploading", "queued", "running", "slicing"}:
             interrupted_slice = state["status"] == "slicing"
-            save_json(path, {**rollback_upload(path.parent, state), "status": "review" if interrupted_slice else "failed", "error": {
+            state = {**rollback_upload(path.parent, state), "status": "review" if interrupted_slice else "failed", "error": {
                 "code": "INTERRUPTED", "message": (
                     "Нарезка прервана. Можно подтвердить план снова." if interrupted_slice
                     else "Подготовка прервана перезапуском сервера."
                 ),
-            }})
+            }}
+            save_json(path, recover_failed_edit(path.parent, state))
+        elif state["status"] == "failed" and state.get("result"):
+            restored = recover_failed_edit(path.parent, state)
+            if restored is not state:
+                save_json(path, restored)
     yield
 
 
@@ -193,19 +198,69 @@ def pending_complexity(folder, state):
     return warnings
 
 
+def last_plan_state(folder, state):
+    result = state.get("result")
+    if not result:
+        return None
+    base = state
+    while base["revision"] > result["revision"]:
+        snapshot = folder / f"rev-{base['revision']}" / "before.json"
+        if not snapshot.is_file():
+            return None
+        previous = read_json(snapshot)
+        if previous["revision"] >= base["revision"]:
+            return None
+        base = previous
+    return base if base["revision"] == result["revision"] else None
+
+
+def recover_failed_edit(folder, state):
+    if state["status"] != "failed" or not state.get("result"):
+        return state
+    base = last_plan_state(folder, state)
+    if not base or base["status"] not in {"review", "approved"}:
+        return state
+    return {**base, "revision_counter": state.get("revision_counter", state["revision"]),
+            "error": {**state["error"], "failed_revision": state["revision"]}}
+
+
+def next_plan_number(state):
+    previous = state.get("result") or {}
+    # Preserve the displayed number of plans saved before separate numbering.
+    return previous.get("plan_number", previous.get("revision", 0)) + 1
+
+
+def copies_only_revision(folder, state):
+    base = last_plan_state(folder, state)
+    if not base or state.get("pending_upload"):
+        return False
+    counts = state.get("model_counts", [])
+    active_ids = {f"{index}-{copy}" for index, count in enumerate(counts) for copy in range(count)} - set(state.get("excluded_instances", []))
+    return ((base.get("model_counts") != counts or base.get("excluded_instances", []) != state.get("excluded_instances", []))
+            and {key: plate for key, plate in base.get("plate_assignments", {}).items() if key in active_ids}
+            == state.get("plate_assignments", {})
+            and all(base.get(key) == state.get(key) for key in ("prompt", "profile_id", "models", "model_suffixes")))
+
+
 async def prepare(job_id: UUID, slicing: bool = False):
     folder = job_dir(job_id)
     path = folder / "status.json"
     state = read_json(path)
 
+    current_step = "slice_model" if slicing else "check_complexity"
+
     def progress(step):
+        nonlocal current_step
+        current_step = step
         save_json(path, {**state, "status": "running", "step": step})
 
     revision = state["revision"]
     failure_status = "review" if slicing else "failed"
 
     def failed(error):
-        save_json(path, {**rollback_upload(folder, state), "status": failure_status, "error": error})
+        failed_state = {**rollback_upload(folder, state), "status": failure_status, "step": current_step,
+                        "error": {**error, "step": current_step}}
+        save_json(path, recover_failed_edit(folder, failed_state))
 
     async with app.state.worker:
         try:
@@ -221,13 +276,18 @@ async def prepare(job_id: UUID, slicing: bool = False):
                 if warnings:
                     save_json(path, {**state, "status": "awaiting_complexity", "complexity_warning": warnings})
                     return
+                copies_only = copies_only_revision(folder, state)
+                state["keep_remaining_positions"] = copies_only
+                progress("inspect_model")
                 result = await run_workflow(
                     job_id, folder, revision, state["prompt"], progress,
                     previous=state.get("result", {}).get("project"), history=state.get("history", []),
+                    copies_only=copies_only,
                 )
+                state.pop("keep_remaining_positions", None)
                 state.pop("pending_upload", None)
                 state.pop("isolated_upload_plate", None)
-                save_json(path, {**state, "status": "review", "result": {**result, "revision": revision}})
+                save_json(path, {**state, "status": "review", "result": {**result, "revision": revision, "plan_number": next_plan_number(state)}})
 
         except* WorkflowError as errors:
             exc = errors.exceptions[0]
@@ -325,6 +385,21 @@ class Approval(Contract):
     revision: Annotated[int, Field(ge=1)]
 
 
+@app.post("/api/jobs/{job_id}/restore-plan")
+async def restore_plan(job_id: UUID, change: Approval):
+    folder = job_dir(job_id)
+    async with app.state.worker:
+        state = job_state(job_id)
+        if state["status"] != "failed" or change.revision != state["revision"]:
+            raise HTTPException(409, "Версия проекта изменилась. Обновите страницу.")
+        base = last_plan_state(folder, state)
+        if not base or base["status"] not in {"review", "approved"}:
+            raise HTTPException(409, "Снимок рабочего плана недоступен. Повторите подготовку через форму правок.")
+        restored = {**base, "revision_counter": state.get("revision_counter", state["revision"])}
+        save_json(folder / "status.json", restored)
+    return restored
+
+
 class ComplexityDecision(Approval):
     accept: StrictBool
 
@@ -358,6 +433,7 @@ class RevisionRequest(Approval):
     model_counts: list[Copies] | None = None
     plate_assignments: dict[str, PlateId] | None = None
     excluded_instances: list[str] | None = None
+    remove_model_id: Annotated[int, Field(ge=0, strict=True)] | None = None
 
 
 Coordinate = Annotated[FiniteFloat, Field(ge=-10_000, le=10_000)]
@@ -434,13 +510,27 @@ def queue_revision(job_id, state, change, background, activity=None):
     if not change.prompt.strip():
         raise HTTPException(422, "Опишите, что нужно изменить.")
     existing_counts = state.get("model_counts", [1] * len(state["models"]))
-    counts = validate_counts(change.model_counts if change.model_counts is not None else existing_counts, len(existing_counts))
+    counts = list(change.model_counts if change.model_counts is not None else existing_counts)
+    removed = set(state.get("removed_model_ids", []))
+    if change.remove_model_id is not None:
+        index = change.remove_model_id
+        if index >= len(existing_counts) or index in removed or len(counts) != len(existing_counts):
+            raise HTTPException(422, "Выбранная модель отсутствует в проекте.")
+        counts[index] = 0
+        removed.add(index)
+        activity = f"Удалена модель «{state['models'][index]}» со всеми экземплярами."
+    if len(counts) != len(existing_counts):
+        raise HTTPException(422, "Укажите количество для каждого исходного файла.")
+    if any(counts[index] for index in removed):
+        raise HTTPException(422, "Удалённую модель можно добавить заново через загрузку файлов.")
     instance_ids = {f"{index}-{number}" for index, count in enumerate(counts) for number in range(count)}
     if change.excluded_instances is not None and set(change.excluded_instances) - instance_ids:
         raise HTTPException(422, "Один из удаляемых экземпляров отсутствует в проекте.")
     excluded = set(change.excluded_instances if change.excluded_instances is not None
                    else state.get("excluded_instances", [])) & instance_ids
     instance_ids -= excluded
+    if len(instance_ids) > MAX_INSTANCES:
+        raise HTTPException(422, f"В проекте допустимо до {MAX_INSTANCES} активных экземпляров.")
     if not instance_ids:
         raise HTTPException(422, "В проекте должна остаться хотя бы одна деталь.")
     if change.plate_assignments is not None and change.plate_assignments.keys() - instance_ids:
@@ -497,7 +587,7 @@ def queue_revision(job_id, state, change, background, activity=None):
               and assignments[identifier] == state.get("plate_assignments", {}).get(identifier)]
     state.update(status="queued", revision=revision, revision_counter=revision, profile_id=profile_id, prompt=change.prompt.strip(), history=history,
                  model_counts=counts, plate_assignments=assignments, excluded_instances=sorted(excluded),
-                 manual_instances=manual)
+                 manual_instances=manual, removed_model_ids=sorted(removed))
     save_json(folder / "status.json", state)
     background.add_task(prepare, job_id)
     return state
@@ -602,7 +692,7 @@ async def edit_placement(job_id: UUID, change: PlacementRequest | TransferReques
                 raise HTTPException(409, "Версия плана изменилась. Откройте актуальную раскладку.")
             result = {key: value for key, value in state["result"].items()
                       if key not in {"metrics", "slice_warning", "execution"}}
-            result.update(preview, revision=revision, project=project, message=message)
+            result.update(preview, revision=revision, plan_number=next_plan_number(state), project=project, message=message)
             state["reserved_plate_ids"] = sorted(set(state.get("reserved_plate_ids", [])) | occupied_plate_ids(state))
             assignments = {**state.get("plate_assignments", {}), change.instance_id: plate_id}
             manual = set(state.get("manual_instances", []))
@@ -641,7 +731,7 @@ async def add_models(
         names, suffixes = upload_metadata(model)
         start = len(state["models"])
         counts = state.get("model_counts", [1] * start)
-        if start + len(model) > MAX_MODELS or sum(counts) + len(model) > MAX_INSTANCES:
+        if start + len(model) > MAX_MODELS or sum(counts) - len(state.get("excluded_instances", [])) + len(model) > MAX_INSTANCES:
             raise HTTPException(422, f"В одном проекте можно хранить до {MAX_MODELS} источников и {MAX_INSTANCES} деталей.")
         existing_suffixes = state.get("model_suffixes", [".stl"] * start)
         previous_size = sum(source_path(folder, index, suffix).stat().st_size

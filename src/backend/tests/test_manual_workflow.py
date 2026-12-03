@@ -172,19 +172,23 @@ class ManualWorkflowTest(unittest.TestCase):
         cube = trimesh.creation.box(extents=[10, 10, 10]).export(file_type="stl")
         endpoint = self.create({"model": ("first.stl", cube)}, "Без поддержек")
         initial = self.state(endpoint, "review")["result"]
+        self.assertEqual(initial["plan_number"], 1)
         second = {"revision": 1, "plate_id": 2}
         self.assertEqual(self.client.post(endpoint + "/plates", json=second).status_code, 200)
         failed = self.client.post(endpoint + "/models", data=second, files={"model": ("broken.stl", b"broken")})
         self.assertEqual(failed.status_code, 202)
-        state = self.state(endpoint, "failed")
+        state = self.state(endpoint, "review")
+        self.assertEqual(state["revision"], 1)
+        self.assertEqual(state["error"]["failed_revision"], 2)
         self.assertEqual(state["result"], initial)
         self.assertEqual(state["models"], ["first.stl"])
         archive = self.jobs / state["job_id"] / "rev-2" / "failed-uploads" / "source-2.stl"
         self.assertEqual(archive.read_bytes(), b"broken")
-        retry = self.client.post(endpoint + "/models", data={**second, "revision": 2},
+        retry = self.client.post(endpoint + "/models", data=second,
                                  files={"model": ("second.stl", cube)})
         self.assertEqual(retry.status_code, 202)
         state = self.state(endpoint, "review")
+        self.assertEqual((state["revision"], state["result"]["plan_number"]), (3, 2))
         self.assertEqual(state["models"], ["first.stl", "second.stl"])
         self.assertEqual([plate["id"] for plate in state["result"]["plates"]], [1, 2])
 
@@ -195,10 +199,10 @@ class ManualWorkflowTest(unittest.TestCase):
         state = self.state(endpoint, "review")
         self.assertIn("second.stl", state["activity"])
         self.client.post(endpoint + "/models", data={"revision": 2}, files={"model": ("broken.stl", b"broken")})
-        self.assertTrue(self.state(endpoint, "failed")["layout_editable"])
-        response = self.client.post(endpoint + "/plates", json={"revision": 3, "plate_id": 2})
+        self.assertEqual(self.state(endpoint, "review")["revision"], 2)
+        response = self.client.post(endpoint + "/plates", json={"revision": 2, "plate_id": 2})
         self.assertEqual(response.status_code, 200, response.text)
-        change = {"revision": 3, "instance_id": "1-0", "plate_id": 2, "x_mm": 97, "y_mm": 54, "rotation_deg": 40}
+        change = {"revision": 2, "instance_id": "1-0", "plate_id": 2, "x_mm": 97, "y_mm": 54, "rotation_deg": 40}
         response = self.client.post(endpoint + "/placement", json=change)
         self.assertEqual(response.status_code, 200, response.text)
         result = self.state(endpoint, "review")

@@ -78,3 +78,16 @@ figcaption { font-size: .85rem; color: var(--muted); margin-top: .5rem; }
 .path-key .travel-line { border-top: 2px dashed #a8bbdc; }
 .plate-preview > .preview-tabs { margin-bottom: .6rem; }
 @media (max-width:720px) { .plate-workspace { grid-template-columns: 1fr; } .plate-preview { grid-row: 1; } .plate-tree { max-height: 20rem; } }
+.model-explanation { max-width: 76ch; margin-block: .75rem 1.25rem; line-height: 1.65; overflow-wrap: anywhere; }
+.model-explanation h3 { margin: 1rem 0 .35rem; font-size: 1.05rem; color: var(--blue); }
+.model-explanation p,.model-explanation ul,.model-explanation ol { margin: .4rem 0; }
+.model-explanation ul,.model-explanation ol { padding-inline-start: 1.5rem; }
+.model-explanation li + li { margin-top: .25rem; }
+.model-explanation code { color: var(--mint); }
+.source-list,.selection-bar { margin-top: .75rem; }
+.source-list form,.selection-bar { display: grid; gap: .45rem; }
+.source-list form { margin-top: .6rem; padding: .65rem; background: var(--field); border-radius: .5rem; overflow-wrap: anywhere; }
+.source-list label span { font-size: .82rem; color: var(--muted); }
+.bed-row,.instance-row { display: flex; align-items: center; gap: .35rem; }
+.instance-row button { min-width: 0; overflow-wrap: anywhere; }
+.selection-bar { position: sticky; top: 0; z-index: 1; background: var(--raised); padding: .55rem; border-radius: .5rem; }

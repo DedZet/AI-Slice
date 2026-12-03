@@ -119,6 +119,14 @@ def analyze_orientations(
     copies = {index: active_copies(state, index) for index in models}
     latest = state.get("result", {}).get("project", {}).get("orientation", {})
     existing = latest.get("parts", [latest]) if latest else []
+    ids = {f"{index}-{number}" for index, numbers in copies.items() for number in numbers}
+    if (state.get("keep_remaining_positions") and ids < {p.get("instance_id") for p in existing}):
+        parts = [p for p in existing if p["instance_id"] in ids]
+        pose = {"id": "layout-1", "parts": parts, "unplaced": [],
+                "minimum_gap_mm": latest.get("minimum_gap_mm", 2.0),
+                **{key: sum(p[key] for p in parts) for key in ("contact_mm2", "overhang_mm2", "support_proxy_mm3", "score")}}
+        save_json(folder / "orientations.json", {"load_model_xyz": load_model_xyz, "priority": priority, "choices": [pose]})
+        return {"orientations": [{k: v for k, v in pose.items() if k != "parts"}]}
     plate_id = state.get("isolated_upload_plate")
     preserved, preserved_unplaced = [], []
     if plate_id is not None:

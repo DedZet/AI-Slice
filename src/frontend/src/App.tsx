@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import './App.css'
+import ModelExplanation from './ModelExplanation'
 const ModelPreview = lazy(() => import('./ModelPreview'))
 const PlateWorkspace = lazy(() => import('./PlateWorkspace'))
 const ToolpathPreview = lazy(() => import('./ToolpathPreview'))
@@ -20,13 +21,14 @@ type Instance = {
 }
 type PlacementChange = { instance_id: string; plate_id?: number; x_mm: number; y_mm: number; rotation_deg: number }
 type RevisionChange = {
-  prompt: string; profile_id?: string; model_counts?: number[]
+  prompt: string; profile_id?: string; model_counts?: number[]; remove_model_id?: number
   plate_assignments?: Record<string, number>; excluded_instances?: string[]
 }
 const MAX_FILES = 80
 const MAX_INSTANCES = 120
 type Result = {
   revision?: number
+  plan_number?: number
   message: string
   mode: 'local' | 'api' | 'local-api'
   risks: string[]
@@ -58,6 +60,7 @@ type Result = {
       outer_wall_speed?: string | string[] | null
     }
   }
+  explanation_warning?: string
   slice_warning?: string
   metrics?: Metrics
   plates?: Plate[]
@@ -65,6 +68,7 @@ type Result = {
 type Job = {
   job_id: string
   profile_id: string
+  removed_model_ids?: number[]
   models?: string[]
   model_counts?: number[]
   plate_assignments?: Record<string, number>
@@ -78,12 +82,14 @@ type Job = {
   activity?: string
   reserved_plate_ids?: number[]
   complexity_warning?: { model_id: number; name: string; faces: number }[]
-  error?: { code: string; message: string }
+  error?: { code: string; message: string; step?: string; failed_revision?: number }
   result?: Result
   artifacts?: string[]
 }
 
 const stages: Record<string, string> = {
+  configure_llm: 'Подключение к LLM',
+  explain_plan: 'Объяснение плана',
   check_complexity: 'Проверка количества треугольников',
   inspect_model: 'Анализ сетки',
   analyze_orientations: 'Подбор ориентации',
@@ -159,14 +165,40 @@ function projectPlates(result: Result, reserved: number[] = []): Plate[] {
     .map(id => ({ id, instance_count: 0 }))].sort((a, b) => a.id - b.id)
 }
 
-function PrintReport({ result, jobId, busy, stale, reserved, onMove, onRemove, onPosition, onEmptyPlate, onAssign }: {
+function instanceCounts(job: Job) {
+  return (job.models ?? []).map((_, index) =>
+    (job.model_counts?.[index] ?? 1) - (job.excluded_instances ?? []).filter(id => id.startsWith(index + '-')).length)
+}
+
+// Preserve surviving instance IDs when editing counts after a selective removal.
+function resizeCopies(job: Job, desired: number[]) {
+  const excluded = new Set(job.excluded_instances)
+  const counts = desired.map((target, index) => {
+    const limit = job.model_counts?.[index] ?? 1
+    const active = Array.from({ length: limit }, (_, i) => i).filter(i => !excluded.has(index + '-' + i))
+    const keep = new Set(active.slice(0, target))
+    for (let i = 0; keep.size < target; i++) keep.add(i)
+    const size = keep.size ? Math.max(...keep) + 1 : 0
+    for (let i = 0; i < Math.max(limit, size); i++) {
+      const id = index + '-' + i
+      if (i < size && !keep.has(i)) excluded.add(id)
+      else excluded.delete(id)
+    }
+    return size
+  })
+  return { model_counts: counts, excluded_instances: [...excluded] }
+}
+
+function PrintReport({ result, jobId, busy, stale, reserved, onMove, onRemove, onPosition, onEmptyPlate, onAssign, job, onRevise }: {
   result: Result; jobId: string; assignments?: Record<string, number>
   reserved?: number[]
   busy: boolean
   stale: boolean
   onMove?: (instance: string, plate: number | null, label: string) => void
   onAssign?: (instance: string, plate: number) => void
-  onRemove?: (instance: string) => void
+  job: Job
+  onRevise?: (change: RevisionChange) => void
+  onRemove?: (instances: string[]) => void
   onPosition?: (change: PlacementChange) => Promise<void>
   onEmptyPlate?: (id: number, add: boolean) => Promise<boolean>
 }) {
@@ -177,6 +209,18 @@ function PrintReport({ result, jobId, busy, stale, reserved, onMove, onRemove, o
   const [selected, setSelected] = useState(plates[0]?.id)
   const [highlighted, setHighlighted] = useState<string | undefined>(parts[0]?.instance_id)
   const [layoutRevision, setLayoutRevision] = useState<number>()
+  const [collapsed, setCollapsed] = useState<number[]>([])
+  const [selection, setSelection] = useState<{ revision?: number; ids: string[] }>({ ids: [] })
+  const checked = selection.revision === result.revision ? selection.ids : []
+  const allParts = [...parts, ...(unplaced ?? [])]
+  const quantities = instanceCounts(job)
+  const total = quantities.reduce((sum, n) => sum + n, 0)
+  function checkbox(item: Instance) {
+    const id = item.instance_id
+    return onRemove && id && <input type="checkbox" aria-label={`Отметить ${item.name} № ${item.copy_number ?? 1}`}
+      checked={checked.includes(id)} onChange={event => setSelection({ revision: result.revision,
+        ids: event.target.checked ? [...checked, id] : checked.filter(value => value !== id) })} />
+  }
   const current = plates.find(plate => plate.id === selected) ?? plates[0]
   const part = parts.find(item => item.instance_id && item.instance_id === highlighted)
   const bounds = part?.bounds_xy_mm
@@ -190,13 +234,13 @@ function PrintReport({ result, jobId, busy, stale, reserved, onMove, onRemove, o
     .find(id => !plates.some(plate => plate.id === id))
   return (
     <section className="report" aria-label="Отчёт подготовки">
-      <h2>{result.revision ? `План печати · версия ${result.revision}` : 'Результат подготовки'}</h2>
+      <h2>{result.revision ? `Рабочая раскладка №${result.plan_number ?? result.revision}` : 'Результат подготовки'}</h2>
       {project.printer && <p>{project.printer} · {project.material}</p>}
       {result.mode === 'local' && <p>Локальный режим. Параметры выбраны по геометрии и распознанным пожеланиям.</p>}
-      {result.message && <details><summary>Обоснование настроек</summary><p>{result.message}</p></details>}
+      {result.message && <details><summary>Обоснование настроек</summary><ModelExplanation text={result.message} /></details>}
       {unplaced && unplaced.length > 0 && <div role="alert">
         <strong>Детали без стола</strong>
-        <ul>{unplaced.map(item => <li key={item.instance_id}>{item.name} · № {item.copy_number}. {item.reason}
+        <ul>{unplaced.map(item => <li key={item.instance_id}>{item.name} · № {item.copy_number}. {item.reason} {checkbox(item)}
           {onAssign && item.instance_id && <select aria-label={`Назначить стол для ${item.name}`} value=""
             onChange={event => item.instance_id && onAssign(item.instance_id, Number(event.target.value))}>
             <option value="" disabled>Выберите стол</option>
@@ -204,7 +248,7 @@ function PrintReport({ result, jobId, busy, stale, reserved, onMove, onRemove, o
             {newPlate !== undefined && <option value={newPlate}>Новый стол</option>}
           </select>}
           {onRemove && item.instance_id && <button type="button" className="secondary"
-            onClick={() => item.instance_id && onRemove(item.instance_id)}>Исключить</button>}
+            onClick={() => item.instance_id && onRemove([item.instance_id])}>Исключить</button>}
         </li>)}</ul>
         <p>Измените профиль, количество экземпляров или размещение перед нарезкой.</p>
       </div>}
@@ -218,21 +262,51 @@ function PrintReport({ result, jobId, busy, stale, reserved, onMove, onRemove, o
                 setHighlighted(undefined)
               }
             }}>Добавить пустой стол</button>}
+          {onRevise && <details className="source-list"><summary>Модели и копии</summary>
+            {job.models?.map((name, i) => !job.removed_model_ids?.includes(i) && <form key={`${result.revision}:${i}`}
+              onSubmit={event => {
+                event.preventDefault()
+                const desired = [...quantities]
+                desired[i] = Number(new FormData(event.currentTarget).get('copies'))
+                if (desired[i] !== quantities[i]) onRevise({ prompt: job.prompt, ...resizeCopies(job, desired) })
+              }}>
+              <label>{name}<span>Экземпляров в проекте</span>
+                <input type="number" name="copies" required min={total === quantities[i] ? 1 : 0}
+                  max={MAX_INSTANCES - total + quantities[i]} defaultValue={quantities[i]} /></label>
+              <button className="secondary">Применить количество</button>
+              <button type="button" className="secondary" disabled={total === quantities[i]} onClick={() => {
+                const beds = new Set(parts.filter(p => p.model_id === i).map(p => p.plate_id ?? 1))
+                if (window.confirm(`Удалить «${name}» из проекта? Экземпляров: ${quantities[i]}, занято столов: ${beds.size}.`))
+                  onRevise({ prompt: job.prompt, remove_model_id: i })
+              }}>Удалить модель целиком</button>
+            </form>)}
+          </details>}
+          {onRevise && <button className="secondary plate-action" onClick={() => onRevise({ prompt: job.prompt })}>Повторить анализ</button>}
+          {onRemove && checked.length > 0 && <div className="selection-bar">
+            <button type="button" disabled={checked.length >= allParts.length}
+              onClick={() => onRemove(checked)}>Убрать выбранные ({checked.length})</button>
+            <button type="button" className="secondary" onClick={() => setSelection({ ids: [] })}>Снять выделение</button>
+            {checked.length >= allParts.length && <small>Оставьте в проекте хотя бы одну деталь.</small>}
+          </div>}
           {plates.map(plate => <section key={plate.id} className="plate-group">
+            <div className="bed-row"><button type="button" className="secondary" aria-expanded={!collapsed.includes(plate.id)}
+              aria-label={`${collapsed.includes(plate.id) ? 'Развернуть' : 'Свернуть'} стол ${plate.id}`}
+              onClick={() => setCollapsed(collapsed.includes(plate.id) ? collapsed.filter(id => id !== plate.id) : [...collapsed, plate.id])}>
+              {collapsed.includes(plate.id) ? '▸' : '▾'}</button>
             <button type="button" className="bed-selector" aria-pressed={plate.id === current?.id}
               onClick={() => { setSelected(plate.id); setHighlighted(parts.find(item => (item.plate_id ?? 1) === plate.id)?.instance_id) }}>
-              Стол {plate.id} · {plate.instance_count || 'пустой'}</button>
+              Стол {plate.id} · {plate.instance_count || 'пустой'}</button></div>
             {!plate.instance_count && onEmptyPlate && <button className="secondary" type="button" disabled={busy}
               onClick={() => void onEmptyPlate(plate.id, false)}>Удалить пустой стол</button>}
-            <ul>{parts.filter(item => (item.plate_id ?? 1) === plate.id).map(item => (
+            <ul hidden={collapsed.includes(plate.id)}>{parts.filter(item => (item.plate_id ?? 1) === plate.id).map(item => (
               <li key={item.instance_id ?? item.model_id}>
-                {item.instance_id ? <button type="button" className="part-selector"
+                <div className="instance-row">{checkbox(item)}{item.instance_id ? <button type="button" className="part-selector"
                   aria-pressed={highlighted === item.instance_id} onClick={() => {
                     setSelected(plate.id)
                     setLayoutRevision(current?.metrics ? result.revision : undefined)
                     setHighlighted(item.instance_id)
                   }}>{item.name}{item.copy_number ? ` · № ${item.copy_number}` : ''}</button>
-                  : item.name}
+                  : item.name}</div>
                 {item.manual_position && <small className="manual-position">Ручное положение</small>}
                 {onMove && item.instance_id && <select aria-label={`Переместить ${item.name} №${item.copy_number}`}
                   value={item.plate_id ?? 1}
@@ -245,8 +319,8 @@ function PrintReport({ result, jobId, busy, stale, reserved, onMove, onRemove, o
                   {plates.map(target => <option key={target.id} value={target.id}>Стол {target.id}</option>)}
                   {newPlate !== undefined && <option value={newPlate}>Перенести на новый стол</option>}
                 </select>}
-                {onRemove && item.instance_id && <button type="button" className="secondary"
-                  onClick={() => item.instance_id && onRemove(item.instance_id)}>Убрать экземпляр</button>}
+                {onRemove && item.instance_id && <button type="button" className="secondary" disabled={total <= 1}
+                  onClick={() => item.instance_id && onRemove([item.instance_id])}>Убрать экземпляр</button>}
               </li>
             ))}</ul>
           </section>)}
@@ -262,13 +336,13 @@ function PrintReport({ result, jobId, busy, stale, reserved, onMove, onRemove, o
               bedOrigin={project.bed_origin_mm} bedSize={project.bed_size_mm} />
               : <PlateWorkspace url={`/api/jobs/${jobId}/preview/${result.revision}.stl`} plates={plates}
                 origin={project.bed_origin_mm} bedSize={project.bed_size_mm} selected={highlighted} busy={busy}
-                onSelect={(plate, id) => { setSelected(plate); setHighlighted(id) }} onMove={onPosition} />}
+                onSelect={(plate, id) => { setSelected(plate); setHighlighted(id); setCollapsed(closed => closed.filter(value => value !== plate)) }} onMove={onPosition} />}
           </Suspense>}
           {!showToolpaths && onPosition && part?.instance_id && <PlacementEditor key={`${result.revision}:${part.instance_id}`}
             part={{ ...part, instance_id: part.instance_id }} center={center} busy={busy} onSave={onPosition} />}
           {current?.metrics && <p>Стол {current.id} · <Measure value={current.metrics.estimated_seconds === null ? null : current.metrics.estimated_seconds / 60} unit="мин" />
             {' · '}<Measure value={current.metrics.filament_g} unit="г" /></p>}
-          {current?.reused_from_revision && <p>Использован G-code версии {current.reused_from_revision}.</p>}
+          {current?.reused_from_revision && <p>Использован G-code из попытки №{current.reused_from_revision}.</p>}
         </div>
       </div>
       <dl className="metrics">
@@ -290,6 +364,7 @@ function PrintReport({ result, jobId, busy, stale, reserved, onMove, onRemove, o
         </div>}
         {result.bridge.max_sampled_bridge_mm !== null && <div><dt>Пролёт моста в выборке</dt><dd><Measure value={result.bridge.max_sampled_bridge_mm} unit="мм" /></dd></div>}
       </dl>
+      {result.explanation_warning && <p role="status" className="notice notice-warning">{result.explanation_warning}</p>}
       {result.slice_warning && <p>{result.slice_warning}</p>}
       {result.warnings && result.warnings.length > 0 && <section aria-label="Замечания к печати">
         <h3>Замечания к печати</h3>
@@ -562,13 +637,14 @@ export default function App() {
       {restoring && <p role="status">Открываем проект…</p>}
       {job && <section className="conversation" aria-label="Диалог">
         {!!job.history?.length && <details className="revision-history"><summary>История правок</summary>{job.history.map((message, index) => (
-          <p className={message.role === 'user' ? 'user-message' : 'assistant-message'} key={index}>{message.content}</p>
+          message.role === 'user' ? <p className="user-message" key={index}>{message.content}</p>
+            : <ModelExplanation key={index} text={message.content} />
         ))}</details>}
         <p className="user-message">{job.activity ?? job.prompt}</p>
         {moving && <><p className="user-message">{moving}</p><p role="status">Переносим деталь…</p></>}
-        {job.models && job.models.length > 1 && <p>Файлы моделей · {job.models.join(', ')}</p>}
-        {live && <p role="status">{job.step ? stages[job.step] : 'Задача в очереди'}</p>}
-        {job.error && <p role="alert">{job.error.message} ({job.error.code})</p>}
+        {job.models && job.models.length > 1 && <p>Файлы моделей · {job.models.filter((_, i) => !job.removed_model_ids?.includes(i)).join(', ')}</p>}
+        {live && <p role="status">{job.status !== 'slicing' && <>Попытка №{job.revision} · </>}{job.step ? stages[job.step] : 'Задача в очереди'}</p>}
+        {job.error && <p role="alert">{job.status === 'failed' && !job.error.failed_revision && <>Попытка №{job.revision} завершилась ошибкой. </>}{job.error.failed_revision && <>Попытка №{job.error.failed_revision} завершилась ошибкой. Открыта последняя рабочая раскладка №{job.result?.plan_number ?? job.result?.revision}. </>}{job.error.step && <strong>{stages[job.error.step] ?? job.error.step}. </strong>}{job.error.message} ({job.error.code})</p>}
         {awaitingComplexity && <section className="notice notice-warning" aria-label="Подтверждение сложности сетки">
           <h3>Большое количество треугольников</h3>
           <p>Подготовка этих моделей может занять больше времени и памяти.</p>
@@ -580,13 +656,14 @@ export default function App() {
             </button>
             <button type="button" className="secondary" disabled={pending}
               onClick={() => void update('complexity', { accept: false })}>
-              {job.result ? 'Вернуться к предыдущей версии' : 'Вернуться к загрузке'}
+              {job.result ? 'Вернуться к рабочей раскладке' : 'Вернуться к загрузке'}
             </button>
           </div>
         </section>}
         {lastPlan && <p>Показана последняя рабочая раскладка.</p>}
         {job.result && (job.result.revision === job.revision || lastPlan) && <PrintReport
-          key={`report:${job.job_id}`} result={job.result} jobId={job.job_id}
+          key={`report:${job.job_id}`} result={job.result} jobId={job.job_id} job={job}
+          onRevise={canEdit ? change => void update('revise', change) : undefined}
           stale={!!lastPlan}
           reserved={job.reserved_plate_ids} onEmptyPlate={layoutEditable ? changeEmptyPlate : undefined}
           busy={pending} onPosition={layoutEditable ? savePlacement : undefined}
@@ -601,11 +678,9 @@ export default function App() {
           } : undefined}
           onAssign={canEdit ? (instance, plate) => void update('revise', { prompt: job.prompt,
             plate_assignments: { ...job.plate_assignments, [instance]: plate } }) : undefined}
-          onRemove={canEdit ? instance => {
-            const plate_assignments = { ...job.plate_assignments }
-            delete plate_assignments[instance]
-            void update('revise', { prompt: job.prompt, plate_assignments,
-              excluded_instances: [...(job.excluded_instances ?? []), instance] })
+          onRemove={canEdit ? instances => {
+            void update('revise', { prompt: job.prompt,
+              excluded_instances: [...new Set([...(job.excluded_instances ?? []), ...instances])] })
           } : undefined} />}
         {job.status === 'review' && job.result?.revision === job.revision && <button type="button"
           disabled={pending || !!job.result?.project.orientation.unplaced?.length}
@@ -620,18 +695,18 @@ export default function App() {
             const prompt = String(form.get('revision_prompt') ?? '').trim() || job.prompt
             const profile_id = String(form.get('revision_profile') ?? '') || undefined
             const model_counts = form.getAll('revision_count').map(Number)
-            void update('revise', { prompt, profile_id, model_counts: model_counts.length ? model_counts : undefined })
+            void update('revise', { prompt, profile_id, ...(model_counts.length ? resizeCopies(job, model_counts) : {}) })
           }}>
             <label>Что изменить?
               <textarea name="revision_prompt" rows={2} maxLength={4000} placeholder="Например, увеличь заполнение до 40%." />
             </label>
             <details>
               <summary>Количество экземпляров</summary>
-              {job.models?.map((name, index) => <label key={index}>{name}
-                <input type="number" name="revision_count" min={0} max={MAX_INSTANCES} required defaultValue={job.model_counts?.[index] ?? 1} />
+              {job.models?.map((name, index) => job.removed_model_ids?.includes(index) ? <input key={index} type="hidden" name="revision_count" value="0" /> : <label key={index}>{name}
+                <input type="number" name="revision_count" min={0} max={MAX_INSTANCES} required defaultValue={instanceCounts(job)[index]} />
               </label>)}
             </details>
-            <label>Профиль для новой версии
+            <label>Профиль для следующей раскладки
               <select name="revision_profile" defaultValue="">
                 <option value="">Сохранить текущий профиль</option>
                 <ProfileOptions profiles={profiles.filter(profile => profile.id !== job.profile_id)} />
